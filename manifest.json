@@ -33,36 +33,6 @@
             "component_name": "qqbot",
             "dependencies": [],
             "enabled": true
-        },
-        {
-            "component_type": "command",
-            "component_name": "bot-ping",
-            "dependencies": [],
-            "enabled": true
-        },
-        {
-            "component_type": "command",
-            "component_name": "bot-version",
-            "dependencies": [],
-            "enabled": true
-        },
-        {
-            "component_type": "command",
-            "component_name": "bot-help",
-            "dependencies": [],
-            "enabled": true
-        },
-        {
-            "component_type": "command",
-            "component_name": "bot-streaming",
-            "dependencies": [],
-            "enabled": true
-        },
-        {
-            "component_type": "command",
-            "component_name": "bot-group-allways",
-            "dependencies": [],
-            "enabled": true
         }
     ],
     "entry_point": "plugin.py",
