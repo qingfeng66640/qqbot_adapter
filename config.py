@@ -192,7 +192,8 @@ class QQBotAdapterConfig(BaseConfig):
         )
         enable_slash_commands: bool = Field(
             default=True,
-            description="是否启用插件内置斜杠指令（/bot-ping 等）。关闭后 '/' 开头消息将完整传给 MoFox 框架处理",
+            description="是否启用插件内置斜杠指令（/bot-ping 等）。已迁移为 MoFox BaseCommand "
+            "组件，由框架 permission_manager 统一做权限检查。关闭后 '/bot-*' 命令将不被框架识别",
             label="启用斜杠指令",
             tag="general",
         )
