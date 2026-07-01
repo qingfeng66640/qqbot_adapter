@@ -29,13 +29,6 @@ from .message_handler import MessageHandler
 from .send_handler import SendHandler
 from .credential_backup import save_credential_backup
 from .service import QQBotService
-from .commands import (
-    QQBotGroupAllwaysCommand,
-    QQBotHelpCommand,
-    QQBotPingCommand,
-    QQBotStreamingCommand,
-    QQBotVersionCommand,
-)
 
 # 抑制 httpx/httpcore 的 SSL INFO/DEBUG 日志（避免刷屏 "SSL connection is closed"）
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -369,9 +362,4 @@ class QQBotAdapterPlugin(BasePlugin):
         return [
             QQBotAdapter,
             QQBotService,
-            QQBotPingCommand,
-            QQBotVersionCommand,
-            QQBotHelpCommand,
-            QQBotStreamingCommand,
-            QQBotGroupAllwaysCommand,
         ]
