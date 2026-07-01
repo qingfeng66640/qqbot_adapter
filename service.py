@@ -4,7 +4,7 @@
 让外部插件可以主动发送 QQ 消息、查询已知用户等。
 
 依赖：
-- 插件层注入：QQBotAdapter 实例（通过 plugin.adapter 引用）
+- 插件层注入：QQBotAdapter 实例（通过 plugin._adapter 引用）
 """
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ class QQBotService(BaseService):
 
     提供主动消息发送、已知用户查询、流式发送等能力。
     其他插件可通过 service_manager 获取本服务后调用。
+
+    所有发送能力均通过 SendHandler 的公共方法调用，不访问其私有成员。
     """
 
     service_name = "qqbot"
@@ -28,16 +30,20 @@ class QQBotService(BaseService):
     version = "1.0.0"
 
     def _get_adapter(self) -> Any:
-        """获取 QQBotAdapter 实例。"""
-        # plugin 是 BasePlugin 实例，QQBotAdapter 由 loader 注入到 plugin._adapter
-        # 这里通过 plugin.adapter 属性访问
-        return getattr(self.plugin, "_adapter", None) or getattr(self.plugin, "adapter", None)
+        """获取 QQBotAdapter 实例。
+
+        Returns:
+            QQBotAdapter 实例；若适配器尚未加载或已卸载，返回 None
+        """
+        # QQBotAdapterPlugin.__init__ 已声明 _adapter 并在 on_adapter_loaded 注入
+        return getattr(self.plugin, "_adapter", None)
 
     def _get_send_handler(self) -> Any:
         """获取 SendHandler 实例。"""
         adapter = self._get_adapter()
         if adapter is None:
             return None
+        # SendHandler 是适配器的公共属性之一，但用 getattr 防御性访问
         return getattr(adapter, "_send_handler", None)
 
     # ============ 已知用户查询 ============
@@ -120,28 +126,7 @@ class QQBotService(BaseService):
         send_handler = self._get_send_handler()
         if send_handler is None:
             return {"success": False, "error": "SendHandler 未初始化"}
-
-        try:
-            token = await send_handler._token_provider.ensure_token()
-            headers = {
-                "Authorization": f"QQBot {token}",
-                "Content-Type": "application/json",
-            }
-
-            if target_type == "group":
-                url = f"{send_handler._base_url}/v2/groups/{target_id}/messages"
-            else:
-                url = f"{send_handler._base_url}/v2/users/{target_id}/messages"
-
-            body = {"content": text, "msg_type": 0}
-            resp = await send_handler._post_api(url, headers, body)
-            return {
-                "success": True,
-                "message_id": resp.get("id", ""),
-            }
-        except Exception as e:
-            logger.error("主动消息发送失败", exc_info=True)
-            return {"success": False, "error": str(e)}
+        return await send_handler.send_proactive_text(target_type, target_id, text)
 
     async def send_proactive_image(
         self,
@@ -162,55 +147,7 @@ class QQBotService(BaseService):
         send_handler = self._get_send_handler()
         if send_handler is None:
             return {"success": False, "error": "SendHandler 未初始化"}
-
-        try:
-            token = await send_handler._token_provider.ensure_token()
-            headers = {
-                "Authorization": f"QQBot {token}",
-                "Content-Type": "application/json",
-            }
-
-            # 上传媒体
-            if target_type == "group":
-                upload_url = f"{send_handler._base_url}/v2/groups/{target_id}/files"
-            else:
-                upload_url = f"{send_handler._base_url}/v2/users/{target_id}/files"
-
-            is_base64 = not image_data.startswith("http")
-            upload_body: dict[str, Any] = {
-                "file_type": 1,  # 图片
-                "srv_send_msg": False,
-            }
-            if is_base64:
-                upload_body["file_data"] = image_data
-            else:
-                upload_body["url"] = image_data
-
-            upload_resp = await send_handler._post_api(upload_url, headers, upload_body)
-            file_info = upload_resp.get("file_info", "")
-            if not file_info:
-                return {"success": False, "error": "媒体上传失败"}
-
-            # 发送 media 消息
-            if target_type == "group":
-                send_url = f"{send_handler._base_url}/v2/groups/{target_id}/messages"
-                send_body: dict[str, Any] = {
-                    "msg_type": 7,
-                    "media": {"file_info": file_info},
-                    "content": "",
-                }
-            else:
-                send_url = f"{send_handler._base_url}/v2/users/{target_id}/messages"
-                send_body = {
-                    "msg_type": 7,
-                    "media": {"file_info": file_info},
-                }
-
-            resp = await send_handler._post_api(send_url, headers, send_body)
-            return {"success": True, "message_id": resp.get("id", "")}
-        except Exception as e:
-            logger.error("主动图片发送失败", exc_info=True)
-            return {"success": False, "error": str(e)}
+        return await send_handler.send_proactive_image(target_type, target_id, image_data)
 
     # ============ 流式发送 ============
 
@@ -261,9 +198,13 @@ class QQBotService(BaseService):
         gateway = getattr(adapter, "_gateway", None)
         bot_user = gateway.bot_user if gateway else {}
 
+        send_handler = getattr(adapter, "_send_handler", None)
+        env = getattr(send_handler, "env", "") if send_handler else ""
+
         return {
             "connected": gateway.is_connected if gateway else False,
             "bot_id": bot_user.get("id", ""),
             "bot_name": bot_user.get("username", ""),
             "platform": getattr(adapter, "platform", "qqbot"),
+            "env": env,
         }
