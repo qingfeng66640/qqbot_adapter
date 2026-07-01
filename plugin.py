@@ -29,6 +29,13 @@ from .message_handler import MessageHandler
 from .send_handler import SendHandler
 from .credential_backup import save_credential_backup
 from .service import QQBotService
+from .commands import (
+    QQBotGroupAllwaysCommand,
+    QQBotHelpCommand,
+    QQBotPingCommand,
+    QQBotStreamingCommand,
+    QQBotVersionCommand,
+)
 
 # 抑制 httpx/httpcore 的 SSL INFO/DEBUG 日志（避免刷屏 "SSL connection is closed"）
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -99,8 +106,8 @@ class QQBotAdapter(BaseAdapter):
         _validate_bot_identity(config)
 
         # 将 adapter 实例注入到 plugin，便于 Service 组件访问
-        if hasattr(self.plugin, "_adapter"):
-            self.plugin._adapter = self
+        # QQBotAdapterPlugin.__init__ 已声明 _adapter，此处直接赋值
+        self.plugin._adapter = self
 
         # 创建 Token 管理器
         token_mgr = TokenManager(config.bot.app_id, config.bot.app_secret)
@@ -359,4 +366,12 @@ class QQBotAdapterPlugin(BasePlugin):
         Returns:
             list[type]: 组件类列表
         """
-        return [QQBotAdapter, QQBotService]
+        return [
+            QQBotAdapter,
+            QQBotService,
+            QQBotPingCommand,
+            QQBotVersionCommand,
+            QQBotHelpCommand,
+            QQBotStreamingCommand,
+            QQBotGroupAllwaysCommand,
+        ]
