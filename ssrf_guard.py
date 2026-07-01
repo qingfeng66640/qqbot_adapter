@@ -1,0 +1,85 @@
+"""SSRF 防护：检查 URL 是否指向内网/私有地址。
+
+对照 openclaw-qqbot 的 utils/ssrf-guard.ts。
+在下载外部 URL（图片/语音/文件）前进行检查，阻止 SSRF 攻击。
+"""
+from __future__ import annotations
+
+import ipaddress
+import socket
+from urllib.parse import urlparse
+
+from src.app.plugin_system.api.log_api import get_logger
+
+logger = get_logger("qqbot_adapter.ssrf_guard")
+
+# 内网/私有 IP 段
+_PRIVATE_NETWORKS = [
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),  # link-local
+    ipaddress.ip_network("0.0.0.0/8"),       # current network
+    ipaddress.ip_network("224.0.0.0/4"),     # multicast
+    ipaddress.ip_network("::1/128"),         # IPv6 loopback
+    ipaddress.ip_network("fe80::/10"),       # IPv6 link-local
+    ipaddress.ip_network("fc00::/7"),        # IPv6 unique local
+]
+
+
+def is_private_url(url: str) -> bool:
+    """检查 URL 是否指向内网/私有地址。
+
+    Args:
+        url: 要检查的 URL
+
+    Returns:
+        True 表示该 URL 指向内网地址，应阻止访问
+    """
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        if not hostname:
+            return True  # 无效 URL，保守阻止
+
+        # 先检查是否是内网 IP
+        try:
+            addr = ipaddress.ip_address(hostname)
+            for net in _PRIVATE_NETWORKS:
+                if addr in net:
+                    logger.warning(f"SSRF 检查阻止：内网 IP {hostname}, URL={url[:100]}")
+                    return True
+            return False
+        except ValueError:
+            # 不是 IP，是域名 — 需要 DNS 解析
+            pass
+
+        # DNS 解析并检查解析后的 IP
+        try:
+            resolved = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC)
+            for _, _, _, _, sockaddr in resolved:
+                addr_str = sockaddr[0]
+                try:
+                    addr = ipaddress.ip_address(addr_str)
+                    for net in _PRIVATE_NETWORKS:
+                        if addr in net:
+                            logger.warning(
+                                f"SSRF 检查阻止：域名 {hostname} 解析到内网 IP "
+                                f"{addr_str}, URL={url[:100]}"
+                            )
+                            return True
+                except ValueError:
+                    pass
+        except socket.gaierror:
+            logger.warning(f"SSRF 检查：DNS 解析失败 {hostname}，阻止访问")
+            return True
+        except Exception:
+            logger.warning(f"SSRF 检查：未知 DNS 错误 {hostname}，保守阻止")
+            return True
+
+        return False
+
+    except Exception:
+        logger.warning(f"SSRF 检查异常，保守阻止: {url[:100]}")
+        return True
