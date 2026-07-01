@@ -171,8 +171,13 @@ class StreamingController:
         if elapsed >= self._throttle_ms:
             await self._flush()
         else:
-            # 在节流窗口内，启动延迟 flush
-            asyncio.ensure_future(self._delayed_flush(self._throttle_ms - elapsed))
+            # 在节流窗口内，启动延迟 flush（纳入 task_manager 统一管理）
+            from src.kernel.concurrency import get_task_manager
+            tm = get_task_manager()
+            tm.create_task(
+                self._delayed_flush(self._throttle_ms - elapsed),
+                name="qqbot_stream_flush",
+            )
 
     async def end(self, text: str | None = None) -> None:
         """终结流式会话。

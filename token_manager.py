@@ -126,8 +126,13 @@ class TokenManager:
         # 先获取首个 token
         await self.fetch_token()
 
-        # 启动后台刷新任务
-        self._refresh_task = asyncio.create_task(self._refresh_loop())
+        # 启动后台刷新任务（纳入 task_manager 统一管理，便于 WatchDog 监控）
+        from src.kernel.concurrency import get_task_manager
+        tm = get_task_manager()
+        self._refresh_task = tm.create_task(
+            self._refresh_loop(),
+            name="qqbot_token_refresh",
+        )
         logger.info("Token 管理器已启动")
 
     async def stop(self) -> None:
