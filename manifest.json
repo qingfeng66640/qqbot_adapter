@@ -25,7 +25,44 @@
         {
             "component_type": "adapter",
             "component_name": "qqbot_adapter",
-            "dependencies": []
+            "dependencies": [],
+            "enabled": true
+        },
+        {
+            "component_type": "service",
+            "component_name": "qqbot",
+            "dependencies": [],
+            "enabled": true
+        },
+        {
+            "component_type": "command",
+            "component_name": "bot-ping",
+            "dependencies": [],
+            "enabled": true
+        },
+        {
+            "component_type": "command",
+            "component_name": "bot-version",
+            "dependencies": [],
+            "enabled": true
+        },
+        {
+            "component_type": "command",
+            "component_name": "bot-help",
+            "dependencies": [],
+            "enabled": true
+        },
+        {
+            "component_type": "command",
+            "component_name": "bot-streaming",
+            "dependencies": [],
+            "enabled": true
+        },
+        {
+            "component_type": "command",
+            "component_name": "bot-group-allways",
+            "dependencies": [],
+            "enabled": true
         }
     ],
     "entry_point": "plugin.py",
@@ -33,5 +70,6 @@
     "python_dependencies": [
         "websockets>=12.0",
         "httpx>=0.24.0"
-    ]
+    ],
+    "dependencies_required": true
 }
