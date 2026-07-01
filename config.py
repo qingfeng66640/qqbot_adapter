@@ -178,23 +178,10 @@ class QQBotAdapterConfig(BaseConfig):
             label="忽略 @其他人（非bot）的消息",
             tag="group",
         )
-        allow_command_bypass: bool = Field(
-            default=False,
-            description="群聊中允许控制命令（/开头）旁路 requireMention 检查。开启后未@bot 的命令消息也会被处理",
-            label="允许命令旁路",
-            tag="group",
-        )
         streaming: bool = Field(
             default=False,
             description="是否启用流式消息（仅 C2C 私聊有效）。开启后 AI 回复将以打字机效果逐步显示",
             label="启用流式消息",
-            tag="general",
-        )
-        enable_slash_commands: bool = Field(
-            default=True,
-            description="是否启用插件内置斜杠指令（/bot-ping 等）。已迁移为 MoFox BaseCommand "
-            "组件，由框架 permission_manager 统一做权限检查。关闭后 '/bot-*' 命令将不被框架识别",
-            label="启用斜杠指令",
             tag="general",
         )
 

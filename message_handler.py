@@ -38,9 +38,8 @@ class MessageHandler:
 
     QQ Bot 消息 payload 的 author 字段中包含 username，可直接提取使用。
 
-    注意：原 slash_commands.py 的斜杠指令拦截已迁移为 BaseCommand 子类
-    （见 commands.py），由 MoFox 框架的 distributor → CommandManager 统一识别
-    和权限检查。本处理器不再在入队前拦截 / 开头的消息。
+    注意：命令路由完全交给 MoFox 框架的 distributor → CommandManager 统一识别和
+    权限检查。本处理器不在入队前拦截 / 开头的消息，也不做任何命令旁路逻辑。
     """
 
     def __init__(self, token_provider: Any = None) -> None:
@@ -543,20 +542,23 @@ class MessageHandler:
         content: str = "",
         sender_id: str = "",
     ) -> str:
-        """群消息门控：四层检查，返回 "pass" 或 "skip"。
+        """群消息门控：三层检查，返回 "pass" 或 "skip"。
 
         对照 openclaw-qqbot 的 resolveGroupMessageGate：
         1. ignoreOtherMentions: @了其他人但未@bot → skip
         2. shouldBlock: 未授权控制命令 → 由 mofox permission_manager 统一处理
            （适配器层不做命令授权，避免与框架权限系统重复或冲突）
         3. requireMention: 需要@但未@ → skip
-        4. commandBypass: 命令旁路（让命令能绕过 requireMention 到达框架命令路由层）
+
+        命令路由完全交给 MoFox 框架的 distributor → CommandManager，适配器层不再做
+        任何命令识别或旁路逻辑。若用户希望未@bot 也能触发框架命令，可将
+        require_mention 设为 false。
 
         Args:
             t: 事件类型
             mentions: @提及列表
             features_config: 功能特性配置
-            content: 消息文本（用于命令检测）
+            content: 消息文本（保留参数，当前未使用）
             sender_id: 发送者 ID（保留参数，当前未使用）
 
         Returns:
@@ -578,14 +580,6 @@ class MessageHandler:
         # Layer 3: requireMention — 需要@才响应
         require_mention = getattr(features_config, "require_mention", True)
         if require_mention and not was_mentioned:
-            # Layer 4: commandBypass — 命令旁路
-            # allow_command_bypass 开启时，纯命令消息（无任何 @）可以绕过 requireMention，
-            # 让 / 开头的消息能到达框架的命令路由层（distributor → CommandManager）。
-            allow_command_bypass = getattr(features_config, "allow_command_bypass", False)
-            is_cmd = bool(content) and content.startswith("/")
-            if allow_command_bypass and is_cmd and not has_any_mention:
-                logger.debug("群消息门控：commandBypass — 控制命令旁路放行")
-                return "pass"
             logger.debug("群消息门控：requireMention — 未@机器人，跳过")
             return "skip"
 
