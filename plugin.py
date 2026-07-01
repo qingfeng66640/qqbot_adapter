@@ -27,6 +27,8 @@ from .gateway import GatewayConnection
 from .token_manager import TokenManager
 from .message_handler import MessageHandler
 from .send_handler import SendHandler
+from .credential_backup import save_credential_backup
+from .service import QQBotService
 
 # 抑制 httpx/httpcore 的 SSL INFO/DEBUG 日志（避免刷屏 "SSL connection is closed"）
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -86,6 +88,7 @@ class QQBotAdapter(BaseAdapter):
         2. 创建 TokenManager 并获取首个 token
         3. 创建 GatewayConnection 并开始监听
         4. 设置 Dispatch 回调 → 父类 AdapterBase.on_platform_message() 处理
+        5. 注入自身到 plugin._adapter 供 Service 组件访问
         """
         logger.info("QQ Bot 适配器正在启动...")
 
@@ -94,6 +97,10 @@ class QQBotAdapter(BaseAdapter):
 
         config = cast(QQBotAdapterConfig, self.plugin.config)
         _validate_bot_identity(config)
+
+        # 将 adapter 实例注入到 plugin，便于 Service 组件访问
+        if hasattr(self.plugin, "_adapter"):
+            self.plugin._adapter = self
 
         # 创建 Token 管理器
         token_mgr = TokenManager(config.bot.app_id, config.bot.app_secret)
@@ -108,7 +115,7 @@ class QQBotAdapter(BaseAdapter):
         )
 
         # 创建消息处理器
-        self._message_handler = MessageHandler()
+        self._message_handler = MessageHandler(token_provider=token_mgr.ensure_token)
 
         # 创建网关连接
         gateway = GatewayConnection(
@@ -132,13 +139,18 @@ class QQBotAdapter(BaseAdapter):
 
         gateway.set_dispatch_callback(on_dispatch)
 
-        # 启动网关连接（在后台异步运行）
-        import asyncio
-        self._gateway_task = asyncio.create_task(gateway.start())
+        # 启动网关连接（在后台异步运行，使用 task_manager 管理）
+        from src.kernel.concurrency import get_task_manager
+        tm = get_task_manager()
+        self._gateway_task = tm.create_task(
+            gateway.start(), name="qqbot_gateway"
+        )
 
         # 等待 READY
         if await gateway.wait_ready(timeout=30.0):
             logger.info("QQ Bot 适配器已就绪")
+            # 启动成功后保存凭证快照，供热重载恢复
+            save_credential_backup("default", config.bot.app_id, config.bot.app_secret)
         else:
             logger.error("QQ Bot 适配器启动超时：未在 30 秒内收到 READY")
 
@@ -192,6 +204,8 @@ class QQBotAdapter(BaseAdapter):
             d=d,
             platform=self.platform,
             features_config=config.features,
+            full_config=config,
+            account_id="default",
         )
 
     async def _send_platform_message(self, envelope: MessageEnvelope) -> None:  # type: ignore[override]
@@ -261,11 +275,13 @@ class QQBotAdapter(BaseAdapter):
 
         gateway.set_dispatch_callback(on_dispatch)
 
-        import asyncio
-        self._gateway_task = asyncio.create_task(gateway.start())
+        from src.kernel.concurrency import get_task_manager
+        tm = get_task_manager()
+        self._gateway_task = tm.create_task(gateway.start(), name="qqbot_gateway_reconnect")
 
         if await gateway.wait_ready(timeout=30.0):
             logger.info("QQ Bot 适配器重连成功")
+            save_credential_backup("default", config.bot.app_id, config.bot.app_secret)
         else:
             logger.error("QQ Bot 适配器重连超时")
 
@@ -331,10 +347,16 @@ class QQBotAdapterPlugin(BasePlugin):
     plugin_description = "对接腾讯 QQ 官方机器人（小龙虾 Bot），支持 AppID + AppSecret 认证"
     configs = [QQBotAdapterConfig]
 
+    def __init__(self, config: QQBotAdapterConfig | None = None) -> None:
+        """初始化插件实例。"""
+        super().__init__(config)
+        # _adapter 由 loader 在实例化 QQBotAdapter 后注入
+        self._adapter: QQBotAdapter | None = None
+
     def get_components(self) -> list[type]:
         """获取插件内所有组件类。
 
         Returns:
             list[type]: 组件类列表
         """
-        return [QQBotAdapter]
+        return [QQBotAdapter, QQBotService]
