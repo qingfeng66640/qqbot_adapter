@@ -1,6 +1,7 @@
 """QQ Bot 出站消息处理器：将 MessageEnvelope 转换为 QQ REST API 调用"""
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -10,6 +11,10 @@ from mofox_wire import MessageEnvelope
 
 from src.app.plugin_system.api.log_api import get_logger
 
+from .chunked_upload import chunked_upload
+from .ssrf_guard import is_private_url
+from .streaming import StreamingController
+
 logger = get_logger("qqbot_adapter.send_handler")
 
 # REST API 基础 URL
@@ -18,6 +23,10 @@ API_BASE_PRODUCTION = "https://api.sgroup.qq.com"
 
 # 被动回复：5 分钟内有效
 PASSIVE_REPLY_WINDOW = 300  # 5 分钟（秒）
+
+# 消息回复限流：同一 msg_id 1小时内最多回复 4 次
+MESSAGE_REPLY_LIMIT = 4
+MESSAGE_REPLY_TTL = 3600  # 1小时（秒）
 
 # 富媒体上传 file_type 枚举
 FILE_TYPE_IMAGE = 1  # 图片：png, jpg
@@ -32,6 +41,66 @@ _SEGMENT_FILE_TYPE_MAP: dict[str, int] = {
     "voice": FILE_TYPE_VOICE,
     "file": FILE_TYPE_FILE,
 }
+
+
+class _ReplyLimiter:
+    """消息回复限流器。
+
+    同一 msg_id 在 1 小时内最多被动回复 4 次。
+    超时自动降级为主动消息。
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[str, tuple[int, float]] = {}  # msg_id → (count, first_reply_at)
+
+    def check(self, msg_id: str) -> tuple[bool, int, str | None]:
+        """检查是否可以被动回复。
+
+        Args:
+            msg_id: 原始消息 ID
+
+        Returns:
+            (allowed, remaining, fallback_reason)
+        """
+        now = time.time()
+
+        # 清理过期记录
+        expired = [
+            mid for mid, (_, first_at) in self._records.items()
+            if now - first_at > MESSAGE_REPLY_TTL
+        ]
+        for mid in expired:
+            del self._records[mid]
+
+        if msg_id not in self._records:
+            return True, MESSAGE_REPLY_LIMIT, None
+
+        count, first_at = self._records[msg_id]
+
+        # 检查是否超过 1 小时
+        if now - first_at > MESSAGE_REPLY_TTL:
+            return False, 0, "expired"
+
+        # 检查是否超过次数限制
+        if count >= MESSAGE_REPLY_LIMIT:
+            return False, 0, "limit_exceeded"
+
+        return True, MESSAGE_REPLY_LIMIT - count, None
+
+    def record(self, msg_id: str) -> None:
+        """记录一次回复。
+
+        Args:
+            msg_id: 原始消息 ID
+        """
+        now = time.time()
+        if msg_id not in self._records:
+            self._records[msg_id] = (1, now)
+        elif now - self._records[msg_id][1] > MESSAGE_REPLY_TTL:
+            self._records[msg_id] = (1, now)
+        else:
+            count, first_at = self._records[msg_id]
+            self._records[msg_id] = (count + 1, first_at)
 
 
 class SendHandler:
@@ -52,6 +121,7 @@ class SendHandler:
         self._env = env
         self._bot_name = bot_name
         self._base_url = API_BASE_PRODUCTION if env == "production" else API_BASE_SANDBOX
+        self._reply_limiter = _ReplyLimiter()
 
     async def send(self, envelope: MessageEnvelope) -> None:
         """发送 MessageEnvelope 到 QQ 平台。
@@ -63,6 +133,46 @@ class SendHandler:
             await self._send_message(envelope)
         except Exception:
             logger.error("发送 QQ 消息失败", exc_info=True)
+
+    async def send_stream(
+        self,
+        text: str,
+        user_openid: str,
+        event_id: str,
+        msg_id: str,
+    ) -> StreamingController | None:
+        """对 C2C 私聊启用流式发送。
+
+        先发"正在输入"通知，然后创建 StreamingController 并发送首个分片。
+        调用方通过 StreamingController.update() 追加内容，最后调用 end() 终结。
+
+        Args:
+            text: 初始文本内容
+            user_openid: 用户 openid
+            event_id: QQ 事件 ID
+            msg_id: 原始消息 ID
+
+        Returns:
+            StreamingController | None: 流式控制器，失败返回 None
+        """
+        sc = StreamingController(
+            token_provider=self._token_provider.ensure_token,
+            base_url=self._base_url,
+            user_openid=user_openid,
+            event_id=event_id,
+            msg_id=msg_id,
+        )
+
+        # 发送"正在输入"通知
+        await sc.send_input_notify()
+
+        # 启动流式会话
+        started = await sc.start(text)
+        if not started:
+            logger.warning("流式会话启动失败，降级到普通发送")
+            return None
+
+        return sc
 
     async def _send_message(self, envelope: MessageEnvelope) -> None:
         """核心发送逻辑。
@@ -90,6 +200,14 @@ class SendHandler:
 
         # 判断是否可以使用被动回复
         can_passive_reply = self._can_passive_reply(msg_id, qq_timestamp)
+
+        # 消息回复限流检查
+        if can_passive_reply and msg_id:
+            allowed, remaining, fallback_reason = self._reply_limiter.check(msg_id)
+            if not allowed:
+                reason_text = "超时" if fallback_reason == "expired" else "超过次数限制"
+                logger.info(f"消息 {msg_id} 被动回复不可用（{reason_text}），降级为主动消息")
+                can_passive_reply = False
 
         token = await self._token_provider.ensure_token()
         headers = {
@@ -181,6 +299,10 @@ class SendHandler:
 
         await self._post_api(url, headers, body)
 
+        # 记录被动回复次数
+        if can_passive_reply and msg_id:
+            self._reply_limiter.record(msg_id)
+
     async def _send_media_message(
         self,
         headers: dict[str, str],
@@ -230,6 +352,11 @@ class SendHandler:
         # 判断是 URL 还是 base64
         is_base64 = not str(media_url).startswith("http")
 
+        # 外部 URL 需要 SSRF 检查
+        if not is_base64 and isinstance(media_url, str) and is_private_url(media_url):
+            logger.warning(f"SSRF 检查阻止上传: {str(media_url)[:100]}")
+            return
+
         upload_body: dict[str, Any] = {
             "file_type": file_type,
             "srv_send_msg": False,  # 推荐模式：仅上传不发送
@@ -244,6 +371,11 @@ class SendHandler:
             upload_resp = await self._post_api(upload_url, headers, upload_body)
         except Exception:
             logger.error(f"上传媒体失败 (file_type={file_type})", exc_info=True)
+            # fallback: 发送文本链接
+            if isinstance(media_url, str) and media_url.startswith("http"):
+                await self._send_fallback_link(
+                    headers, target_type, target_id, media_url, msg_id, can_passive_reply
+                )
             return
 
         file_uuid = upload_resp.get("file_uuid", "")
@@ -372,3 +504,61 @@ class SendHandler:
                 texts.append(self._extract_text(data))
 
         return "".join(texts)
+
+    async def _send_fallback_link(
+        self,
+        headers: dict[str, str],
+        target_type: str,
+        target_id: str,
+        media_url: str,
+        msg_id: str,
+        can_passive_reply: bool,
+    ) -> None:
+        """媒体发送失败时发送原始 URL 作为文本链接兜底。
+
+        Args:
+            headers: HTTP 请求头
+            target_type: 目标类型 "group" 或 "user"
+            target_id: group_openid 或 user_openid
+            media_url: 原始媒体 URL
+            msg_id: 原始消息 ID
+            can_passive_reply: 是否可以使用被动回复
+        """
+        fallback_text = f"\U0001f4ce {media_url}"
+        try:
+            await self._send_text_message(
+                headers, target_type, target_id, fallback_text, msg_id, can_passive_reply,
+            )
+            logger.info(f"媒体发送失败，已发送链接兜底: {media_url[:80]}")
+        except Exception:
+            logger.error(f"链接兜底也发送失败: {media_url[:80]}", exc_info=True)
+
+    async def upload_media_chunked(
+        self,
+        target_type: str,
+        target_id: str,
+        file_path: str,
+        file_type: int,
+    ) -> dict[str, Any]:
+        """通过大文件分片上传将本地文件上传到 QQ。
+
+        Args:
+            target_type: 目标类型 "group" 或 "user"
+            target_id: group_openid 或 user_openid
+            file_path: 本地文件路径
+            file_type: 1=图片, 2=视频, 3=语音, 4=文件
+
+        Returns:
+            dict with file_uuid, file_info, ttl
+
+        Raises:
+            UploadDailyLimitExceededError: 超过每日累积上传限制
+        """
+        return await chunked_upload(
+            base_url=self._base_url,
+            token_provider=self._token_provider.ensure_token,
+            target_type=target_type,
+            target_id=target_id,
+            file_path=file_path,
+            file_type=file_type,
+        )
