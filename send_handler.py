@@ -505,6 +505,163 @@ class SendHandler:
 
         return "".join(texts)
 
+    @property
+    def base_url(self) -> str:
+        """返回 REST API 基础 URL（供 Service 等外部组件使用）。"""
+        return self._base_url
+
+    @property
+    def env(self) -> str:
+        """返回运行环境标识。"""
+        return self._env
+
+    @property
+    def bot_name(self) -> str:
+        """返回 Bot 名称。"""
+        return self._bot_name
+
+    async def get_token(self) -> str:
+        """获取当前有效的 access_token（供 Service 等外部组件使用）。
+
+        Returns:
+            str: 当前有效的 access_token
+        """
+        return await self._token_provider.ensure_token()
+
+    async def post_api(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
+        """发送 POST 请求到 QQ REST API（供 Service 等外部组件使用）。
+
+        包含错误处理和 token 过期重试逻辑。
+
+        Args:
+            url: 完整的 API URL
+            headers: 请求头（会就地修改 Authorization 字段）
+            body: 请求体
+
+        Returns:
+            dict: API 响应 JSON
+        """
+        return await self._post_api(url, headers, body)
+
+    async def send_proactive_text(
+        self,
+        target_type: str,
+        target_id: str,
+        text: str,
+    ) -> dict[str, Any]:
+        """主动发送文本消息（不带 msg_id 被动回复）。
+
+        供 QQBotService 调用，复用既有 _post_api 逻辑。
+
+        Args:
+            target_type: "user" (C2C) 或 "group"
+            target_id: user_openid 或 group_openid
+            text: 文本内容
+
+        Returns:
+            dict with success, message_id, error
+        """
+        try:
+            token = await self._token_provider.ensure_token()
+            headers = {
+                "Authorization": f"QQBot {token}",
+                "Content-Type": "application/json",
+            }
+
+            if target_type == "group":
+                url = f"{self._base_url}/v2/groups/{target_id}/messages"
+            else:
+                url = f"{self._base_url}/v2/users/{target_id}/messages"
+
+            body = {"content": text, "msg_type": 0}
+            resp = await self._post_api(url, headers, body)
+            return {
+                "success": True,
+                "message_id": resp.get("id", ""),
+            }
+        except Exception as e:
+            logger.error("主动消息发送失败", exc_info=True)
+            return {"success": False, "error": str(e)}
+
+    async def send_proactive_image(
+        self,
+        target_type: str,
+        target_id: str,
+        image_data: str,
+    ) -> dict[str, Any]:
+        """主动发送图片消息。
+
+        供 QQBotService 调用。对 URL 形式的 image_data 执行 SSRF 检查，
+        与 _send_media_message 的安全策略保持一致。
+
+        Args:
+            target_type: "user" 或 "group"
+            target_id: 目标 openid
+            image_data: base64 字符串或公网 URL
+
+        Returns:
+            dict with success, message_id, error
+        """
+        try:
+            # 外部 URL 需要 SSRF 检查（与 _send_media_message 对齐）
+            is_url = image_data.startswith("http")
+            if is_url and is_private_url(image_data):
+                logger.warning(f"SSRF 检查阻止主动上传: {image_data[:100]}")
+                return {"success": False, "error": "URL failed SSRF check"}
+
+            token = await self._token_provider.ensure_token()
+            headers = {
+                "Authorization": f"QQBot {token}",
+                "Content-Type": "application/json",
+            }
+
+            # 上传媒体
+            if target_type == "group":
+                upload_url = f"{self._base_url}/v2/groups/{target_id}/files"
+            else:
+                upload_url = f"{self._base_url}/v2/users/{target_id}/files"
+
+            is_base64 = not is_url
+            upload_body: dict[str, Any] = {
+                "file_type": FILE_TYPE_IMAGE,
+                "srv_send_msg": False,
+            }
+            if is_base64:
+                upload_body["file_data"] = image_data
+            else:
+                upload_body["url"] = image_data
+
+            upload_resp = await self._post_api(upload_url, headers, upload_body)
+            file_info = upload_resp.get("file_info", "")
+            if not file_info:
+                return {"success": False, "error": "媒体上传失败"}
+
+            # 发送 media 消息
+            if target_type == "group":
+                send_url = f"{self._base_url}/v2/groups/{target_id}/messages"
+                send_body: dict[str, Any] = {
+                    "msg_type": 7,
+                    "media": {"file_info": file_info},
+                    "content": "",
+                }
+            else:
+                send_url = f"{self._base_url}/v2/users/{target_id}/messages"
+                send_body = {
+                    "msg_type": 7,
+                    "media": {"file_info": file_info},
+                }
+
+            resp = await self._post_api(send_url, headers, send_body)
+            return {"success": True, "message_id": resp.get("id", "")}
+        except Exception as e:
+            logger.error("主动图片发送失败", exc_info=True)
+            return {"success": False, "error": str(e)}
+
     async def _send_fallback_link(
         self,
         headers: dict[str, str],
