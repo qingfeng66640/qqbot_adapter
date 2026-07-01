@@ -166,6 +166,36 @@ class QQBotAdapterConfig(BaseConfig):
             label="调试：打印原始 payload",
             tag="debug",
         )
+        require_mention: bool = Field(
+            default=True,
+            description="群聊中是否需要 @机器人才响应（默认 true）。设为 false 时所有群消息都会触发 AI 回复",
+            label="群聊需要 @机器人",
+            tag="group",
+        )
+        ignore_other_mentions: bool = Field(
+            default=False,
+            description="群聊中 @了其他用户但没有 @机器人时，是否丢弃消息（默认 false）。开启后 @其他人的消息不会触发 AI",
+            label="忽略 @其他人（非bot）的消息",
+            tag="group",
+        )
+        allow_command_bypass: bool = Field(
+            default=False,
+            description="群聊中允许控制命令（/开头）旁路 requireMention 检查。开启后未@bot 的命令消息也会被处理",
+            label="允许命令旁路",
+            tag="group",
+        )
+        streaming: bool = Field(
+            default=False,
+            description="是否启用流式消息（仅 C2C 私聊有效）。开启后 AI 回复将以打字机效果逐步显示",
+            label="启用流式消息",
+            tag="general",
+        )
+        enable_slash_commands: bool = Field(
+            default=True,
+            description="是否启用插件内置斜杠指令（/bot-ping 等）。关闭后 '/' 开头消息将完整传给 MoFox 框架处理",
+            label="启用斜杠指令",
+            tag="general",
+        )
 
     plugin: PluginSection = Field(default_factory=PluginSection)
     bot: BotSection = Field(default_factory=BotSection)

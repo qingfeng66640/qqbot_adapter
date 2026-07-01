@@ -45,3 +45,6 @@ htmlcov/
 config/local_*.toml
 *.log
 REVIEW.md
+
+# Progress documentation
+.progress/
