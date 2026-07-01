@@ -14,7 +14,6 @@ from mofox_wire.types import UserRole
 from src.app.plugin_system.api.log_api import get_logger
 
 from .ssrf_guard import is_private_url
-from .slash_commands import match_command
 from .known_users import record_known_user
 
 logger = get_logger("qqbot_adapter.message_handler")
@@ -38,6 +37,10 @@ class MessageHandler:
     支持按钮交互事件 (INTERACTION_CREATE) 的基本 ACK。
 
     QQ Bot 消息 payload 的 author 字段中包含 username，可直接提取使用。
+
+    注意：原 slash_commands.py 的斜杠指令拦截已迁移为 BaseCommand 子类
+    （见 commands.py），由 MoFox 框架的 distributor → CommandManager 统一识别
+    和权限检查。本处理器不再在入队前拦截 / 开头的消息。
     """
 
     def __init__(self, token_provider: Any = None) -> None:
@@ -45,7 +48,7 @@ class MessageHandler:
 
         Args:
             token_provider: 可选，async callable 返回 access_token。
-                           用于 INTERACTION_CREATE ACK 和斜杠指令回复等场景。
+                           用于 INTERACTION_CREATE ACK 等场景。
         """
         self._token_provider = token_provider
 
@@ -65,27 +68,12 @@ class MessageHandler:
             d: 事件数据
             platform: 平台标识
             features_config: 功能特性配置
-            full_config: 可选，完整插件配置（用于斜杠指令匹配）
+            full_config: 可选，完整插件配置（保留参数，当前未使用）
+            account_id: 账号 ID
 
         Returns:
             MessageEnvelope | None: 转换后的消息信封，不需要处理时返回 None
         """
-        # 斜杠指令拦截：在消息处理流程最前端匹配
-        if t in (EVENT_C2C_MESSAGE_CREATE, EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_MESSAGE_CREATE):
-            content = d.get("content", "").strip()
-            if content.startswith("/") and full_config:
-                sender_id = (
-                    d.get("author", {}).get("user_openid", "")
-                    or d.get("author", {}).get("member_openid", "")
-                )
-                message_id = d.get("id", "")
-                reply = await match_command(content, full_config, sender_id, message_id)
-                if reply is not None:
-                    logger.info(f"斜杠指令命中: {content[:40]}")
-                    # 直接发送回复，不进入 AI 流程
-                    await self._do_slash_reply(t, d, reply)
-                    return None
-
         if t == EVENT_C2C_MESSAGE_CREATE:
             # 记录已知用户
             author = d.get("author", {})
@@ -548,17 +536,6 @@ class MessageHandler:
             return True
 
     @staticmethod
-    def _is_control_command(content: str) -> bool:
-        """检测消息是否包含框架控制命令（/开头）。
-
-        简单实现：任何 / 开头的消息都视为控制命令。
-        对照 openclaw-qqbot 的 hasControlCommand，由框架运行时判断。
-        """
-        if not content:
-            return False
-        return content.startswith("/")
-
-    @staticmethod
     def _apply_group_message_gate(
         t: str,
         mentions: list[dict[str, Any]],
@@ -570,16 +547,17 @@ class MessageHandler:
 
         对照 openclaw-qqbot 的 resolveGroupMessageGate：
         1. ignoreOtherMentions: @了其他人但未@bot → skip
-        2. shouldBlock: 未授权控制命令 → skip
+        2. shouldBlock: 未授权控制命令 → 由 mofox permission_manager 统一处理
+           （适配器层不做命令授权，避免与框架权限系统重复或冲突）
         3. requireMention: 需要@但未@ → skip
-        4. commandBypass: 命令旁路（已授权命令可绕过 requireMention）
+        4. commandBypass: 命令旁路（让命令能绕过 requireMention 到达框架命令路由层）
 
         Args:
             t: 事件类型
             mentions: @提及列表
             features_config: 功能特性配置
             content: 消息文本（用于命令检测）
-            sender_id: 发送者 ID（用于授权检查）
+            sender_id: 发送者 ID（保留参数，当前未使用）
 
         Returns:
             "pass" 放行 或 "skip" 跳过
@@ -593,18 +571,16 @@ class MessageHandler:
             logger.debug("群消息门控：ignoreOtherMentions — @了其他人但未@bot，跳过")
             return "skip"
 
-        # Layer 2: shouldBlock — 未授权控制命令静默拦截
-        # 当斜杠指令关闭且消息是 / 开头命令时，由 mofox 处理（放行）
-        # 这里不再做"未授权命令拦截"，因为命令授权由 mofox 框架统一处理
-        # 保留接口位以兼容未来扩展
+        # Layer 2: shouldBlock — 适配器层不做命令授权
+        # 命令授权由 mofox permission_manager 在 execute_command 阶段统一处理，
+        # 适配器层不再实现 shouldBlock，避免与框架权限系统重复或冲突。
 
         # Layer 3: requireMention — 需要@才响应
         require_mention = getattr(features_config, "require_mention", True)
         if require_mention and not was_mentioned:
             # Layer 4: commandBypass — 命令旁路
-            # 如果消息是控制命令且授权，可以绕过 requireMention
-            # 命令授权检查：默认允许所有人发命令（mofox 框架会做进一步处理）
-            # 这里仅在命令旁路开启时放行
+            # allow_command_bypass 开启时，纯命令消息（无任何 @）可以绕过 requireMention，
+            # 让 / 开头的消息能到达框架的命令路由层（distributor → CommandManager）。
             allow_command_bypass = getattr(features_config, "allow_command_bypass", False)
             is_cmd = bool(content) and content.startswith("/")
             if allow_command_bypass and is_cmd and not has_any_mention:
@@ -658,62 +634,6 @@ class MessageHandler:
             logger.debug(
                 f"INTERACTION_CREATE (id={interaction_id})：无 token_provider，跳过 ACK"
             )
-
-    async def _do_slash_reply(
-        self,
-        t: str,
-        d: dict[str, Any],
-        reply_text: str,
-    ) -> None:
-        """直接发送斜杠指令回复文本，绕过 AI 处理流程。
-
-        Args:
-            t: 事件类型
-            d: 事件数据
-            reply_text: 回复文本
-        """
-        import httpx
-
-        if not self._token_provider:
-            return
-
-        author = d.get("author", {})
-        msg_id = d.get("id", "")
-
-        try:
-            token = await self._token_provider()
-            headers = {
-                "Authorization": f"QQBot {token}",
-                "Content-Type": "application/json",
-            }
-
-            if t == "C2C_MESSAGE_CREATE":
-                user_openid = author.get("user_openid", "")
-                if not user_openid:
-                    return
-                api_base = "https://api.sgroup.qq.com"
-                url = f"{api_base}/v2/users/{user_openid}/messages"
-            elif t in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
-                group_openid = d.get("group_openid", "")
-                if not group_openid:
-                    return
-                api_base = "https://api.sgroup.qq.com"
-                url = f"{api_base}/v2/groups/{group_openid}/messages"
-            else:
-                return
-
-            body: dict[str, Any] = {"content": reply_text, "msg_type": 0}
-            if msg_id:
-                body["msg_id"] = msg_id
-
-            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
-
-            logger.info(f"斜杠指令回复发送成功: {reply_text[:40]}")
-
-        except Exception:
-            logger.error("斜杠指令回复发送失败", exc_info=True)
 
     async def _acknowledge_interaction(self, token: str, interaction_id: str) -> None:
         """发送 INTERACTION_CREATE ACK 到 QQ API。
