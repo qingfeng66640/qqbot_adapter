@@ -239,8 +239,10 @@ class GatewayConnection:
         )
         logger.info("WebSocket 连接已建立")
 
-        # 启动监听循环
-        self._listen_task = asyncio.create_task(self._listen_loop())
+        # 启动监听循环（使用 task_manager 管理任务）
+        from src.kernel.concurrency import get_task_manager
+        tm = get_task_manager()
+        self._listen_task = tm.create_task(self._listen_loop(), name="qqbot_gateway_listen")
 
     async def start(self) -> None:
         """启动网关连接（含自动重连逻辑）"""
@@ -376,7 +378,12 @@ class GatewayConnection:
             await self._send_identify()
 
         # 启动心跳循环（首心跳带 jitter 防止惊群和超时）
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval_sec))
+        from src.kernel.concurrency import get_task_manager
+        tm = get_task_manager()
+        self._heartbeat_task = tm.create_task(
+            self._heartbeat_loop(interval_sec),
+            name="qqbot_gateway_heartbeat",
+        )
 
     async def _handle_dispatch(self, d: dict[str, Any], s: int | None, t: str | None) -> None:
         """处理 OpCode 0 Dispatch 事件"""
