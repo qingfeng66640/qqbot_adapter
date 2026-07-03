@@ -61,11 +61,14 @@ def _load() -> dict[str, dict[str, Any]]:
 
 
 def _save(data: dict[str, dict[str, Any]]) -> None:
-    """保存已知用户到文件。"""
+    """保存已知用户到文件（原子写入）。"""
     try:
         path = _get_storage_path()
-        with open(path, "w", encoding="utf-8") as f:
+        # 原子写入：先写临时文件再 rename，避免进程崩溃截断主文件
+        tmp_path = path.with_suffix(".json.tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        tmp_path.replace(path)
     except Exception:
         logger.error("保存已知用户数据失败", exc_info=True)
 
@@ -161,7 +164,9 @@ async def record_known_user_async(
 
 
 def get_known_user(account_id: str, user_type: str, openid: str) -> dict[str, Any] | None:
-    """获取指定用户信息。
+    """获取指定用户信息（同步，文件 I/O 阻塞）。
+
+    调用方在 async 路径中应使用 get_known_user_async。
 
     Args:
         account_id: 账户 ID
@@ -175,13 +180,23 @@ def get_known_user(account_id: str, user_type: str, openid: str) -> dict[str, An
     return data.get(_make_key(account_id, user_type, openid))
 
 
+async def get_known_user_async(
+    account_id: str, user_type: str, openid: str
+) -> dict[str, Any] | None:
+    """获取指定用户信息（异步，不阻塞事件循环）。"""
+    data = await asyncio.to_thread(_load)
+    return data.get(_make_key(account_id, user_type, openid))
+
+
 def list_known_users(
     account_id: str | None = None,
     user_type: str | None = None,
     sort_by_last_seen: bool = True,
     limit: int = 0,
 ) -> list[dict[str, Any]]:
-    """列出已知用户。
+    """列出已知用户（同步，文件 I/O 阻塞）。
+
+    调用方在 async 路径中应使用 list_known_users_async。
 
     Args:
         account_id: 可选，按账户过滤
@@ -193,6 +208,28 @@ def list_known_users(
         用户记录列表
     """
     data = _load()
+    return _filter_and_sort(data, account_id, user_type, sort_by_last_seen, limit)
+
+
+async def list_known_users_async(
+    account_id: str | None = None,
+    user_type: str | None = None,
+    sort_by_last_seen: bool = True,
+    limit: int = 0,
+) -> list[dict[str, Any]]:
+    """列出已知用户（异步，不阻塞事件循环）。"""
+    data = await asyncio.to_thread(_load)
+    return _filter_and_sort(data, account_id, user_type, sort_by_last_seen, limit)
+
+
+def _filter_and_sort(
+    data: dict[str, dict[str, Any]],
+    account_id: str | None,
+    user_type: str | None,
+    sort_by_last_seen: bool,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """公共过滤排序逻辑。"""
     result = list(data.values())
 
     if account_id:
@@ -210,7 +247,9 @@ def list_known_users(
 
 
 def remove_known_user(account_id: str, user_type: str, openid: str) -> bool:
-    """删除指定用户。
+    """删除指定用户（同步，文件 I/O 阻塞）。
+
+    调用方在 async 路径中应使用 remove_known_user_async。
 
     Returns:
         True 表示已删除，False 表示用户不存在
@@ -224,8 +263,24 @@ def remove_known_user(account_id: str, user_type: str, openid: str) -> bool:
     return False
 
 
+async def remove_known_user_async(
+    account_id: str, user_type: str, openid: str
+) -> bool:
+    """删除指定用户（异步，不阻塞事件循环）。"""
+    async with _save_lock:
+        data = await asyncio.to_thread(_load)
+        key = _make_key(account_id, user_type, openid)
+        if key in data:
+            del data[key]
+            await asyncio.to_thread(_save, data)
+            return True
+        return False
+
+
 def clear_known_users(account_id: str | None = None) -> int:
-    """清除已知用户。
+    """清除已知用户（同步，文件 I/O 阻塞）。
+
+    调用方在 async 路径中应使用 clear_known_users_async。
 
     Args:
         account_id: 可选，只清除指定账户的用户
@@ -246,13 +301,41 @@ def clear_known_users(account_id: str | None = None) -> int:
     return count
 
 
+async def clear_known_users_async(account_id: str | None = None) -> int:
+    """清除已知用户（异步，不阻塞事件循环）。"""
+    async with _save_lock:
+        data = await asyncio.to_thread(_load)
+        if account_id:
+            keys_to_del = [k for k, v in data.items() if v.get("account_id") == account_id]
+            for k in keys_to_del:
+                del data[k]
+            await asyncio.to_thread(_save, data)
+            return len(keys_to_del)
+
+        count = len(data)
+        await asyncio.to_thread(_save, {})
+        return count
+
+
 def get_known_users_stats(account_id: str | None = None) -> dict[str, int]:
-    """获取已知用户统计。
+    """获取已知用户统计（同步，文件 I/O 阻塞）。
+
+    调用方在 async 路径中应使用 get_known_users_stats_async。
 
     Returns:
         dict with total, c2c, group counts
     """
     users = list_known_users(account_id=account_id)
+    return {
+        "total": len(users),
+        "c2c": sum(1 for u in users if u.get("type") == "c2c"),
+        "group": sum(1 for u in users if u.get("type") == "group"),
+    }
+
+
+async def get_known_users_stats_async(account_id: str | None = None) -> dict[str, int]:
+    """获取已知用户统计（异步，不阻塞事件循环）。"""
+    users = await list_known_users_async(account_id=account_id)
     return {
         "total": len(users),
         "c2c": sum(1 for u in users if u.get("type") == "c2c"),
