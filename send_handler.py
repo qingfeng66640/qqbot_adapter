@@ -27,6 +27,8 @@ PASSIVE_REPLY_WINDOW = 300  # 5 分钟（秒）
 # 消息回复限流：同一 msg_id 1小时内最多回复 4 次
 MESSAGE_REPLY_LIMIT = 4
 MESSAGE_REPLY_TTL = 3600  # 1小时（秒）
+# 限流记录最大容量，防止攻击者用大量不同 msg_id 撑爆内存
+REPLY_LIMITER_MAX_RECORDS = 10000
 
 # 富媒体上传 file_type 枚举
 FILE_TYPE_IMAGE = 1  # 图片：png, jpg
@@ -43,15 +45,59 @@ _SEGMENT_FILE_TYPE_MAP: dict[str, int] = {
 }
 
 
+def _sanitize_proactive_error(e: Exception) -> str:
+    """对外错误信息白名单过滤。
+
+    主动消息发送失败时，str(e) 可能包含 URL、target_id、QQ API 内部错误等
+    敏感信息。返回粗粒度分类，详细错误只进日志。
+    """
+    msg = str(e).lower()
+    if "token" in msg or "401" in msg or "unauthorized" in msg:
+        return "token 获取失败"
+    if "429" in msg or "rate" in msg or "limit" in msg:
+        return "QQ API 限频"
+    if "timeout" in msg or "timed out" in msg:
+        return "请求超时"
+    if "connection" in msg or "network" in msg or "dns" in msg:
+        return "网络错误"
+    return "发送失败"
+
+
 class _ReplyLimiter:
     """消息回复限流器。
 
     同一 msg_id 在 1 小时内最多被动回复 4 次。
     超时自动降级为主动消息。
+
+    内存保护：_records 容量上限 REPLY_LIMITER_MAX_RECORDS，
+    超限时清空最早记录，避免攻击者用大量不同 msg_id 撑爆内存。
     """
 
     def __init__(self) -> None:
         self._records: dict[str, tuple[int, float]] = {}  # msg_id → (count, first_reply_at)
+
+    def _evict_expired(self, now: float) -> None:
+        """清理过期记录。"""
+        expired = [
+            mid for mid, (_, first_at) in self._records.items()
+            if now - first_at > MESSAGE_REPLY_TTL
+        ]
+        for mid in expired:
+            del self._records[mid]
+
+    def _evict_if_too_large(self) -> None:
+        """容量超限时清空最早记录。
+
+        简化策略：直接按 first_at 升序删除最早 20% 记录。
+        在高并发攻击场景下足够防止内存膨胀。
+        """
+        if len(self._records) <= REPLY_LIMITER_MAX_RECORDS:
+            return
+        # 按 first_at 升序排序，删除最早的 20%
+        sorted_items = sorted(self._records.items(), key=lambda kv: kv[1][1])
+        evict_count = max(1, len(sorted_items) // 5)
+        for mid, _ in sorted_items[:evict_count]:
+            del self._records[mid]
 
     def check(self, msg_id: str) -> tuple[bool, int, str | None]:
         """检查是否可以被动回复。
@@ -63,14 +109,8 @@ class _ReplyLimiter:
             (allowed, remaining, fallback_reason)
         """
         now = time.time()
-
-        # 清理过期记录
-        expired = [
-            mid for mid, (_, first_at) in self._records.items()
-            if now - first_at > MESSAGE_REPLY_TTL
-        ]
-        for mid in expired:
-            del self._records[mid]
+        self._evict_expired(now)
+        self._evict_if_too_large()
 
         if msg_id not in self._records:
             return True, MESSAGE_REPLY_LIMIT, None
@@ -101,6 +141,7 @@ class _ReplyLimiter:
         else:
             count, first_at = self._records[msg_id]
             self._records[msg_id] = (count + 1, first_at)
+        self._evict_if_too_large()
 
 
 class SendHandler:
@@ -564,7 +605,8 @@ class SendHandler:
             text: 文本内容
 
         Returns:
-            dict with success, message_id, error
+            dict with success, message_id, error。
+            对外 error 信息做白名单过滤，详细错误只进日志。
         """
         try:
             token = await self._token_provider.ensure_token()
@@ -586,7 +628,7 @@ class SendHandler:
             }
         except Exception as e:
             logger.error("主动消息发送失败", exc_info=True)
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": _sanitize_proactive_error(e)}
 
     async def send_proactive_image(
         self,
@@ -605,14 +647,15 @@ class SendHandler:
             image_data: base64 字符串或公网 URL
 
         Returns:
-            dict with success, message_id, error
+            dict with success, message_id, error。
+            对外 error 信息做白名单过滤，详细错误只进日志。
         """
         try:
             # 外部 URL 需要 SSRF 检查（与 _send_media_message 对齐）
             is_url = image_data.startswith("http")
             if is_url and is_private_url(image_data):
                 logger.warning(f"SSRF 检查阻止主动上传: {image_data[:100]}")
-                return {"success": False, "error": "URL failed SSRF check"}
+                return {"success": False, "error": "URL 未通过 SSRF 检查"}
 
             token = await self._token_provider.ensure_token()
             headers = {
@@ -639,6 +682,7 @@ class SendHandler:
             upload_resp = await self._post_api(upload_url, headers, upload_body)
             file_info = upload_resp.get("file_info", "")
             if not file_info:
+                logger.error("主动图片发送失败：响应缺少 file_info, resp=%s", upload_resp)
                 return {"success": False, "error": "媒体上传失败"}
 
             # 发送 media 消息
@@ -660,7 +704,7 @@ class SendHandler:
             return {"success": True, "message_id": resp.get("id", "")}
         except Exception as e:
             logger.error("主动图片发送失败", exc_info=True)
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": _sanitize_proactive_error(e)}
 
     async def _send_fallback_link(
         self,
