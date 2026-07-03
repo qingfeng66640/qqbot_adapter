@@ -227,7 +227,7 @@ class StreamingController:
                 return
 
             # 只发送增量部分
-            content = text[self._sent_length:] if not final else text[self._sent_length:]
+            content = text[self._sent_length:]
             if not content and not final:
                 self._pending_text = None
                 return

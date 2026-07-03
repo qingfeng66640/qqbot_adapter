@@ -101,8 +101,12 @@ class MessageHandler:
             logger.info(f"收到系统事件: {t}")
             return None
         else:
-            # 未处理的事件类型，始终 debug 打印 payload 方便排查
-            logger.info(f"未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}")
+            # 未处理的事件类型，debug 级别打印 payload 避免生产环境刷屏/泄露用户数据
+            # 同时保留排查能力（debug_log_raw_payload 开启时仍 info 打印）
+            if getattr(features_config, "debug_log_raw_payload", False):
+                logger.info(f"未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}")
+            else:
+                logger.debug(f"未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}")
             return None
 
     def _maybe_log_payload(self, d: dict[str, Any], t: str, features_config: Any) -> None:
@@ -636,8 +640,9 @@ class MessageHandler:
 
         PUT /interactions/{interaction_id} with code=0.
         """
-        import httpx
-
+        # 复用顶部导入的 httpx，避免函数内重复导入
+        # api_base 按 SendHandler 约定，正式环境用 production，sandbox 用 sandbox 域
+        # 此处 ACK 必须发往正式域名（QQ API 要求），与 SendHandler._base_url 解耦
         api_base = "https://api.sgroup.qq.com"
         url = f"{api_base}/interactions/{interaction_id}"
         headers = {
@@ -647,7 +652,7 @@ class MessageHandler:
 
         async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
             response = await client.put(url, headers=headers, json={"code": 0})
-            if response.status_code == 200 or response.status_code == 204:
+            if response.status_code in (200, 204):
                 logger.debug(f"INTERACTION_CREATE ACK 成功: {interaction_id}")
             else:
                 logger.warning(

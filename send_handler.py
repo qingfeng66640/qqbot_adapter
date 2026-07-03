@@ -134,6 +134,8 @@ class _ReplyLimiter:
             msg_id: 原始消息 ID
         """
         now = time.time()
+        # 同步清理过期记录，避免 record 单独调用时留下过期项
+        self._evict_expired(now)
         if msg_id not in self._records:
             self._records[msg_id] = (1, now)
         elif now - self._records[msg_id][1] > MESSAGE_REPLY_TTL:
@@ -455,17 +457,32 @@ class SendHandler:
         """发送 POST 请求到 QQ REST API。
 
         包含错误处理和 token 过期重试逻辑。
+
+        Args:
+            url: 完整的 API URL
+            headers: 请求头（不会就地修改，401 重试时用副本）
+            body: 请求体
+
+        Returns:
+            dict: API 响应 JSON
+
+        Raises:
+            httpx.HTTPStatusError: QQ API 返回非 2xx 状态码
+            httpx.RequestError: 网络/连接/超时错误
         """
         try:
             async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
                 response = await client.post(url, headers=headers, json=body)
 
                 if response.status_code == 401:
-                    # Token 过期，刷新后重试
+                    # Token 过期，刷新后重试（用 headers 副本，不污染调用方栈上对象）
                     logger.warning("Token 可能已过期，刷新后重试")
                     await self._token_provider.fetch_token()
-                    headers["Authorization"] = f"QQBot {self._token_provider.access_token}"
-                    response = await client.post(url, headers=headers, json=body)
+                    retry_headers = {
+                        **headers,
+                        "Authorization": f"QQBot {self._token_provider.access_token}",
+                    }
+                    response = await client.post(url, headers=retry_headers, json=body)
 
                 response.raise_for_status()
 
@@ -482,10 +499,18 @@ class SendHandler:
                 pass
 
             if e.response.status_code == 429:
-                logger.warning(f"QQ API 限频 (429)，响应: {error_body}")
+                # 429 响应体可能含 QQ 内部 trace，仅记 warning 不写完整 body
+                logger.warning(
+                    "QQ API 限频 (429) status=%s url=%s",
+                    e.response.status_code,
+                    url,
+                )
             else:
                 logger.error(
-                    f"QQ API 错误 ({e.response.status_code}): {error_body[:500]}, URL: {url}"
+                    "QQ API 错误 status=%s body=%s url=%s",
+                    e.response.status_code,
+                    error_body[:500],
+                    url,
                 )
             raise
 

@@ -273,8 +273,10 @@ class GatewayConnection:
                 logger.error(f"已达到最大重连次数 {self._max_reconnect_attempts}，停止重连")
                 break
 
-            # 指数退避 + jitter: min(30s, 1.5s * 2^min(attempt,5)) + random(0, 1.5s)
-            wait_time = min(30.0, 1.5 * (2 ** min(attempt - 1, 5))) + random.uniform(0, 1.5)
+            # 指数退避 + jitter: min(30s, base * 2^min(attempt,5)) + random(0, base/2)
+            # base 由 config.connection.reconnect_interval 控制（默认 5s）
+            base = self._reconnect_interval if self._reconnect_interval > 0 else 5.0
+            wait_time = min(30.0, base * (2 ** min(attempt - 1, 5))) + random.uniform(0, base / 2)
             logger.info(f"将在 {wait_time:.1f} 秒后重连（第 {attempt} 次）...")
             await asyncio.sleep(wait_time)
 
