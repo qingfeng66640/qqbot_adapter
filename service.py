@@ -13,6 +13,13 @@ from typing import Any
 from src.app.plugin_system.base import BaseService
 from src.kernel.logger import get_logger
 
+from .known_users import (
+    get_known_user,
+    get_known_users_stats,
+    list_known_users,
+    remove_known_user,
+)
+
 logger = get_logger("qqbot_adapter.service")
 
 
@@ -36,8 +43,9 @@ class QQBotService(BaseService):
         Returns:
             QQBotAdapter 实例；若适配器尚未加载或已卸载，返回 None
         """
-        # 优先走公共属性 adapter，回退到 _adapter 以兼容旧版
-        return getattr(self.plugin, "adapter", None) or getattr(self.plugin, "_adapter", None)
+        # 直接读公共属性 adapter；缺失时返回 None，不走私有成员回退，
+        # 避免掩盖上层装配 bug
+        return getattr(self.plugin, "adapter", None)
 
     def _get_send_handler(self) -> Any:
         """获取 SendHandler 实例。"""
@@ -45,14 +53,14 @@ class QQBotService(BaseService):
         if adapter is None:
             return None
         # 走公共属性 send_handler（QQBotAdapter 已暴露）
-        return getattr(adapter, "send_handler", None) or getattr(adapter, "_send_handler", None)
+        return getattr(adapter, "send_handler", None)
 
     def _get_gateway(self) -> Any:
         """获取 GatewayConnection 实例。"""
         adapter = self._get_adapter()
         if adapter is None:
             return None
-        return getattr(adapter, "gateway", None) or getattr(adapter, "_gateway", None)
+        return getattr(adapter, "gateway", None)
 
     # ============ 已知用户查询 ============
 
@@ -70,9 +78,7 @@ class QQBotService(BaseService):
         Returns:
             用户记录列表
         """
-        from .known_users import list_known_users_async
-
-        return await list_known_users_async(
+        return await list_known_users(
             account_id="default",
             user_type=user_type,
             sort_by_last_seen=True,
@@ -93,15 +99,11 @@ class QQBotService(BaseService):
         Returns:
             用户记录 dict 或 None
         """
-        from .known_users import get_known_user_async
-
-        return await get_known_user_async("default", user_type, openid)
+        return await get_known_user("default", user_type, openid)
 
     async def get_known_users_stats(self) -> dict[str, int]:
         """获取已知用户统计。"""
-        from .known_users import get_known_users_stats_async
-
-        return await get_known_users_stats_async("default")
+        return await get_known_users_stats("default")
 
     async def remove_known_user(
         self,
@@ -109,9 +111,7 @@ class QQBotService(BaseService):
         openid: str,
     ) -> bool:
         """删除指定已知用户。"""
-        from .known_users import remove_known_user_async
-
-        return await remove_known_user_async("default", user_type, openid)
+        return await remove_known_user("default", user_type, openid)
 
     # ============ 主动消息发送 ============
 
