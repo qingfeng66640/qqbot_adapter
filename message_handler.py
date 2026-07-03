@@ -42,14 +42,17 @@ class MessageHandler:
     权限检查。本处理器不在入队前拦截 / 开头的消息，也不做任何命令旁路逻辑。
     """
 
-    def __init__(self, token_provider: Any = None) -> None:
+    def __init__(self, token_provider: Any = None, http_client: httpx.AsyncClient | None = None) -> None:
         """初始化消息处理器。
 
         Args:
             token_provider: 可选，async callable 返回 access_token。
                            用于 INTERACTION_CREATE ACK 等场景。
+            http_client: 共享的 httpx.AsyncClient（由 QQBotAdapter 注入），
+                        用于下载附件与发送 ACK。None 时回退到独立 client（仅测试用）。
         """
         self._token_provider = token_provider
+        self._http_client = http_client
 
     async def convert(
         self,
@@ -98,21 +101,27 @@ class MessageHandler:
             await self._handle_interaction_create(d, features_config)
             return None
         elif t in (EVENT_FRIEND_ADD, EVENT_GROUP_ADD_ROBOT):
-            logger.info(f"收到系统事件: {t}")
+            logger.info("收到系统事件: %s", t)
             return None
         else:
             # 未处理的事件类型，debug 级别打印 payload 避免生产环境刷屏/泄露用户数据
             # 同时保留排查能力（debug_log_raw_payload 开启时仍 info 打印）
             if getattr(features_config, "debug_log_raw_payload", False):
-                logger.info(f"未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}")
+                logger.info(
+                    "未处理事件 (t=%s) 原始 payload:\n%s",
+                    t, json.dumps(d, ensure_ascii=False, indent=2),
+                )
             else:
-                logger.debug(f"未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}")
+                logger.debug(
+                    "未处理事件 (t=%s) 原始 payload:\n%s",
+                    t, json.dumps(d, ensure_ascii=False, indent=2),
+                )
             return None
 
     def _maybe_log_payload(self, d: dict[str, Any], t: str, features_config: Any) -> None:
         """如果开启了 debug_log_raw_payload 配置，打印原始 payload。"""
         if getattr(features_config, "debug_log_raw_payload", False):
-            logger.info(f"收到 {t} 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}")
+            logger.info("收到 %s 原始 payload:\n%s", t, json.dumps(d, ensure_ascii=False, indent=2))
 
     def _replace_mentions(self, content: str, mentions: list[dict[str, Any]]) -> str:
         """替换 content 中的 <@OPENID> 为可读格式 @<username：openid>。"""
@@ -239,7 +248,7 @@ class MessageHandler:
 
         # 检查封禁列表
         if self._is_user_banned(user_openid, features_config):
-            logger.debug(f"用户 {user_openid} 在封禁列表中，跳过消息")
+            logger.debug("用户 %s 在封禁列表中，跳过消息", user_openid)
             return None
 
         # 检查私聊黑白名单
@@ -324,7 +333,7 @@ class MessageHandler:
 
         # 检查封禁列表
         if self._is_user_banned(member_openid, features_config):
-            logger.debug(f"群成员 {member_openid} 在封禁列表中，跳过消息")
+            logger.debug("群成员 %s 在封禁列表中，跳过消息", member_openid)
             return None
 
         # 检查群聊黑白名单
@@ -452,8 +461,8 @@ class MessageHandler:
             else:
                 # 未知附件类型（如合并转发卡片）：记录类型名方便后续支持
                 logger.info(
-                    f"未识别的附件类型: content_type={content_type!r}, "
-                    f"filename={att.get('filename', '')}, url={att_url[:80]}"
+                    "未识别的附件类型: content_type=%r, filename=%s, url=%s",
+                    content_type, att.get("filename", ""), att_url[:80],
                 )
                 segments.append({
                     "type": "unknown",
@@ -483,16 +492,20 @@ class MessageHandler:
         try:
             # SSRF 检查（DNS 解析已异步化，不会阻塞事件循环）
             if await is_private_url(url):
-                logger.warning(f"SSRF 检查阻止下载: {url[:100]}")
+                logger.warning("SSRF 检查阻止下载: %s", url[:100])
                 return None
 
-            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                data = response.content
-                return base64.b64encode(data).decode("utf-8")
+            # 共享 client（生产）或独立 client（测试回退）
+            if self._http_client is not None:
+                response = await self._http_client.get(url)
+            else:
+                async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+                    response = await client.get(url)
+            response.raise_for_status()
+            data = response.content
+            return base64.b64encode(data).decode("utf-8")
         except Exception:
-            logger.debug(f"下载资源失败: {url[:100]}")
+            logger.debug("下载资源失败: %s", url[:100])
             return None
 
     def _is_user_banned(self, user_id: str, features_config: Any) -> bool:
@@ -511,12 +524,12 @@ class MessageHandler:
         gid = str(group_openid)
         if group_list_type == "blacklist":
             if gid in group_list:
-                logger.debug(f"群聊 {gid} 在黑名单中，跳过")
+                logger.debug("群聊 %s 在黑名单中，跳过", gid)
                 return False
             return True
         else:  # whitelist
             if gid not in group_list:
-                logger.debug(f"群聊 {gid} 不在白名单中，跳过")
+                logger.debug("群聊 %s 不在白名单中，跳过", gid)
                 return False
             return True
 
@@ -531,12 +544,12 @@ class MessageHandler:
         uid = str(user_openid)
         if private_list_type == "blacklist":
             if uid in private_list:
-                logger.debug(f"用户 {uid} 在私聊黑名单中，跳过")
+                logger.debug("用户 %s 在私聊黑名单中，跳过", uid)
                 return False
             return True
         else:  # whitelist
             if uid not in private_list:
-                logger.debug(f"用户 {uid} 不在私聊白名单中，跳过")
+                logger.debug("用户 %s 不在私聊白名单中，跳过", uid)
                 return False
             return True
 
@@ -616,8 +629,9 @@ class MessageHandler:
         button_data = d.get("data", {}).get("resolved", {}).get("button_data", "")
 
         logger.info(
-            f"收到 INTERACTION_CREATE: id={interaction_id}, scene={scene_desc}, "
-            f"button_data={button_data[:80] if button_data else 'N/A'}"
+            "收到 INTERACTION_CREATE: id=%s, scene=%s, button_data=%s",
+            interaction_id, scene_desc,
+            button_data[:80] if button_data else "N/A",
         )
 
         # 发送 ACK 回应（code=0 表示成功）
@@ -627,12 +641,13 @@ class MessageHandler:
                 await self._acknowledge_interaction(token, interaction_id)
             except Exception:
                 logger.warning(
-                    f"INTERACTION_CREATE ACK 失败 (id={interaction_id})，"
-                    "token_provider 不可用或 API 调用失败"
+                    "INTERACTION_CREATE ACK 失败 (id=%s)，token_provider 不可用或 API 调用失败",
+                    interaction_id,
                 )
         else:
             logger.debug(
-                f"INTERACTION_CREATE (id={interaction_id})：无 token_provider，跳过 ACK"
+                "INTERACTION_CREATE (id=%s)：无 token_provider，跳过 ACK",
+                interaction_id,
             )
 
     async def _acknowledge_interaction(self, token: str, interaction_id: str) -> None:
@@ -650,12 +665,15 @@ class MessageHandler:
             "Content-Type": "application/json",
         }
 
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-            response = await client.put(url, headers=headers, json={"code": 0})
-            if response.status_code in (200, 204):
-                logger.debug(f"INTERACTION_CREATE ACK 成功: {interaction_id}")
-            else:
-                logger.warning(
-                    f"INTERACTION_CREATE ACK 返回非预期状态码: "
-                    f"{response.status_code} for {interaction_id}"
-                )
+        if self._http_client is not None:
+            response = await self._http_client.put(url, headers=headers, json={"code": 0}, timeout=10.0)
+        else:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                response = await client.put(url, headers=headers, json={"code": 0})
+        if response.status_code in (200, 204):
+            logger.debug("INTERACTION_CREATE ACK 成功: %s", interaction_id)
+        else:
+            logger.warning(
+                "INTERACTION_CREATE ACK 返回非预期状态码: %s for %s",
+                response.status_code, interaction_id,
+            )
