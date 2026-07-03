@@ -186,7 +186,67 @@ class QQBotAdapterConfig(BaseConfig):
             tag="general",
         )
 
+    @config_section("http", title="HTTP 客户端", tag="network")
+    class HttpSection(SectionBase):
+        """HTTP 客户端连接池配置。
+
+        各组件（TokenManager / SendHandler / MessageHandler / GatewayConnection /
+        StreamingController / chunked_upload）共享同一组连接池参数，启用 keep-alive
+        与 HTTP/2 复用 TLS 连接，降低握手开销。
+        """
+
+        max_keepalive_connections: int = Field(
+            default=20,
+            description="保持的空闲连接数上限",
+            label="最大空闲连接",
+            ge=1,
+            le=100,
+            tag="network",
+        )
+        max_connections: int = Field(
+            default=50,
+            description="总连接数上限（含活跃与空闲）",
+            label="最大连接数",
+            ge=1,
+            le=200,
+            tag="network",
+        )
+        keepalive_expiry: float = Field(
+            default=30.0,
+            description="空闲连接保活时间（秒）",
+            label="保活时间",
+            ge=1.0,
+            le=300.0,
+            step=1.0,
+            tag="network",
+        )
+        connect_timeout: float = Field(
+            default=10.0,
+            description="连接建立超时（秒）",
+            label="连接超时",
+            ge=1.0,
+            le=60.0,
+            step=1.0,
+            tag="network",
+        )
+        request_timeout: float = Field(
+            default=30.0,
+            description="默认请求超时（秒），部分长操作（分片上传）会单独覆盖",
+            label="请求超时",
+            ge=1.0,
+            le=300.0,
+            step=1.0,
+            tag="network",
+        )
+        http2: bool = Field(
+            default=True,
+            description="启用 HTTP/2（服务端不支持时自动降级到 HTTP/1.1）",
+            label="启用 HTTP/2",
+            tag="network",
+        )
+
     plugin: PluginSection = Field(default_factory=PluginSection)
     bot: BotSection = Field(default_factory=BotSection)
     connection: ConnectionSection = Field(default_factory=ConnectionSection)
     features: FeaturesSection = Field(default_factory=FeaturesSection)
+    http: HttpSection = Field(default_factory=HttpSection)
