@@ -12,6 +12,10 @@ import asyncio
 import time
 from typing import Any, Callable, Awaitable
 
+import httpx
+
+from src.kernel.concurrency import get_task_manager
+
 # 流式消息常量
 STREAM_INPUT_MODE_REPLACE = "replace"
 STREAM_INPUT_STATE_GENERATING = 1
@@ -63,6 +67,8 @@ class StreamingController:
         # 并发控制
         self._flush_lock = asyncio.Lock()
         self._pending_text: str | None = None
+        # 标记是否已有 delayed_flush 在等待，避免节流窗口内多次 update 重复创建任务
+        self._flush_pending: bool = False
 
         # 统计
         self.sent_chunks: int = 0
@@ -85,8 +91,6 @@ class StreamingController:
         Returns:
             ref_idx 或 None
         """
-        import httpx
-
         try:
             token = await self._token()
             url = f"{self._base_url}/v2/users/{self._user_openid}/messages"
@@ -117,8 +121,6 @@ class StreamingController:
         Returns:
             True 表示流式会话已成功启动
         """
-        import httpx
-
         if self._stream_msg_id or self._is_done:
             return True
 
@@ -177,12 +179,14 @@ class StreamingController:
             await self._flush()
         else:
             # 在节流窗口内，启动延迟 flush（纳入 task_manager 统一管理）
-            from src.kernel.concurrency import get_task_manager
-            tm = get_task_manager()
-            tm.create_task(
-                self._delayed_flush(self._throttle_ms - elapsed),
-                name="qqbot_stream_flush",
-            )
+            # 单一 pending flush 标志：避免多次 update 触发多个 delayed_flush 竞跑
+            if not self._flush_pending:
+                self._flush_pending = True
+                tm = get_task_manager()
+                tm.create_task(
+                    self._delayed_flush(self._throttle_ms - elapsed),
+                    name="qqbot_stream_flush",
+                )
 
     async def end(self, text: str | None = None) -> None:
         """终结流式会话。
@@ -200,9 +204,12 @@ class StreamingController:
         await self._flush(final=True)
 
     async def _delayed_flush(self, delay_ms: float) -> None:
-        """延迟 flush。"""
-        await asyncio.sleep(delay_ms / 1000)
-        await self._flush()
+        """延迟 flush。结束时清 _flush_pending，让下一次 update 可重新调度。"""
+        try:
+            await asyncio.sleep(delay_ms / 1000)
+            await self._flush()
+        finally:
+            self._flush_pending = False
 
     async def _flush(self, final: bool = False) -> None:
         """发送一次流式更新。
@@ -210,8 +217,6 @@ class StreamingController:
         Args:
             final: 是否是终结分片
         """
-        import httpx
-
         async with self._flush_lock:
             if self._is_done:
                 return
