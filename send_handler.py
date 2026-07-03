@@ -157,10 +157,12 @@ class SendHandler:
     def __init__(
         self,
         token_provider: Any,  # TokenManager
+        http_client: httpx.AsyncClient,
         env: str = "sandbox",
         bot_name: str = "QQBot",
     ) -> None:
         self._token_provider = token_provider
+        self._http_client = http_client
         self._env = env
         self._bot_name = bot_name
         self._base_url = API_BASE_PRODUCTION if env == "production" else API_BASE_SANDBOX
@@ -204,6 +206,7 @@ class SendHandler:
             user_openid=user_openid,
             event_id=event_id,
             msg_id=msg_id,
+            http_client=self._http_client,
         )
 
         # 发送"正在输入"通知
@@ -249,7 +252,7 @@ class SendHandler:
             allowed, remaining, fallback_reason = self._reply_limiter.check(msg_id)
             if not allowed:
                 reason_text = "超时" if fallback_reason == "expired" else "超过次数限制"
-                logger.info(f"消息 {msg_id} 被动回复不可用（{reason_text}），降级为主动消息")
+                logger.info("消息 %s 被动回复不可用（%s），降级为主动消息", msg_id, reason_text)
                 can_passive_reply = False
 
         token = await self._token_provider.ensure_token()
@@ -335,10 +338,10 @@ class SendHandler:
         if can_passive_reply and msg_id:
             body["msg_id"] = msg_id
             target_label = "群聊" if target_type == "group" else "单聊"
-            logger.info(f"使用被动回复发送{target_label}消息到 {target_id}")
+            logger.info("使用被动回复发送%s消息到 %s", target_label, target_id)
         else:
             target_label = "群聊" if target_type == "group" else "单聊"
-            logger.info(f"使用主动消息发送{target_label}消息到 {target_id}")
+            logger.info("使用主动消息发送%s消息到 %s", target_label, target_id)
 
         await self._post_api(url, headers, body)
 
@@ -379,7 +382,7 @@ class SendHandler:
         elif isinstance(media_data, str):
             media_url = media_data
         else:
-            logger.error(f"媒体数据格式不支持: {type(media_data)}")
+            logger.error("媒体数据格式不支持: %s", type(media_data))
             return
 
         if not media_url:
@@ -397,7 +400,7 @@ class SendHandler:
 
         # 外部 URL 需要 SSRF 检查（DNS 解析已异步化）
         if not is_base64 and isinstance(media_url, str) and await is_private_url(media_url):
-            logger.warning(f"SSRF 检查阻止上传: {str(media_url)[:100]}")
+            logger.warning("SSRF 检查阻止上传: %s", str(media_url)[:100])
             return
 
         upload_body: dict[str, Any] = {
@@ -413,7 +416,7 @@ class SendHandler:
         try:
             upload_resp = await self._post_api(upload_url, headers, upload_body)
         except Exception:
-            logger.error(f"上传媒体失败 (file_type={file_type})", exc_info=True)
+            logger.error("上传媒体失败 (file_type=%s)", file_type, exc_info=True)
             # fallback: 发送文本链接
             if isinstance(media_url, str) and media_url.startswith("http"):
                 await self._send_fallback_link(
@@ -425,7 +428,10 @@ class SendHandler:
         file_info = upload_resp.get("file_info", "")
 
         if not file_uuid:
-            logger.error(f"上传媒体失败，响应中没有 file_uuid: {upload_resp}")
+            logger.error("上传媒体失败，响应中没有 file_uuid: code=%s message=%s",
+                upload_resp.get("code", "") if isinstance(upload_resp, dict) else "",
+                str(upload_resp.get("message", ""))[:120] if isinstance(upload_resp, dict) else "",
+            )
             return
 
         # 步骤 2：发送 media 消息 (msg_type=7)
@@ -471,25 +477,24 @@ class SendHandler:
             httpx.RequestError: 网络/连接/超时错误
         """
         try:
-            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-                response = await client.post(url, headers=headers, json=body)
+            response = await self._http_client.post(url, headers=headers, json=body)
 
-                if response.status_code == 401:
-                    # Token 过期，刷新后重试（用 headers 副本，不污染调用方栈上对象）
-                    logger.warning("Token 可能已过期，刷新后重试")
-                    await self._token_provider.fetch_token()
-                    retry_headers = {
-                        **headers,
-                        "Authorization": f"QQBot {self._token_provider.access_token}",
-                    }
-                    response = await client.post(url, headers=retry_headers, json=body)
+            if response.status_code == 401:
+                # Token 过期，刷新后重试（用 headers 副本，不污染调用方栈上对象）
+                logger.warning("Token 可能已过期，刷新后重试")
+                await self._token_provider.fetch_token()
+                retry_headers = {
+                    **headers,
+                    "Authorization": f"QQBot {self._token_provider.access_token}",
+                }
+                response = await self._http_client.post(url, headers=retry_headers, json=body)
 
-                response.raise_for_status()
+            response.raise_for_status()
 
-                if response.status_code == 204 or not response.content:
-                    return {}
+            if response.status_code == 204 or not response.content:
+                return {}
 
-                return response.json()
+            return response.json()
 
         except httpx.HTTPStatusError as e:
             error_body = ""
@@ -512,6 +517,15 @@ class SendHandler:
                     error_body[:500],
                     url,
                 )
+            raise
+        except httpx.RequestError as e:
+            # ConnectError / TimeoutException / ReadError / NetworkError 统一在此记录
+            # 与 docstring 声明的 Raises 一致，便于上层按类型处理
+            logger.warning(
+                "QQ API 请求失败 type=%s url=%s",
+                type(e).__name__,
+                url,
+            )
             raise
 
     def _can_passive_reply(self, msg_id: str, qq_timestamp: str) -> bool:
@@ -544,7 +558,7 @@ class SendHandler:
                 return elapsed < PASSIVE_REPLY_WINDOW
 
             except (ValueError, TypeError):
-                logger.debug(f"无法解析时间戳 {qq_timestamp}，跳过时间窗口检查")
+                logger.debug("无法解析时间戳 %s，跳过时间窗口检查", qq_timestamp)
                 return True  # 仍尝试被动回复，让服务端判断是否过期
 
         return True
@@ -679,7 +693,7 @@ class SendHandler:
             # 外部 URL 需要 SSRF 检查（与 _send_media_message 对齐，DNS 解析已异步化）
             is_url = image_data.startswith("http")
             if is_url and await is_private_url(image_data):
-                logger.warning(f"SSRF 检查阻止主动上传: {image_data[:100]}")
+                logger.warning("SSRF 检查阻止主动上传: %s", image_data[:100])
                 return {"success": False, "error": "URL 未通过 SSRF 检查"}
 
             token = await self._token_provider.ensure_token()
@@ -760,9 +774,9 @@ class SendHandler:
             await self._send_text_message(
                 headers, target_type, target_id, fallback_text, msg_id, can_passive_reply,
             )
-            logger.info(f"媒体发送失败，已发送链接兜底: {media_url[:80]}")
+            logger.info("媒体发送失败，已发送链接兜底: %s", media_url[:80])
         except Exception:
-            logger.error(f"链接兜底也发送失败: {media_url[:80]}", exc_info=True)
+            logger.error("链接兜底也发送失败: %s", media_url[:80], exc_info=True)
 
     async def upload_media_chunked(
         self,
@@ -792,4 +806,5 @@ class SendHandler:
             target_id=target_id,
             file_path=file_path,
             file_type=file_type,
+            http_client=self._http_client,
         )
