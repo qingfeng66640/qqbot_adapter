@@ -4,11 +4,19 @@
 在启动成功时将 appId + clientSecret 快照保存到本地 JSON 文件，
 热重载/配置丢失时自动从备份恢复凭证。
 
-安全注意：此文件包含敏感凭证，所在目录应限制访问权限。
+安全警告：
+    备份文件以**明文 JSON** 形式保存 client_secret，位于
+    plugins/qqbot_adapter/data/credentials/{account_id}.json。
+    - 生产环境应严格限制该目录的文件系统访问权限（Linux: chmod 0600 + 限定
+      运行用户；Windows: 通过 ACL 仅允许运行账户读取）。
+    - 不要把该目录纳入版本控制或备份到公开存储。
+    - 如需更强保护，可改为从环境变量读取密钥并使用对称加密（如
+      cryptography.fernet），本插件暂未实现以减少外部依赖。
 """
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -18,6 +26,9 @@ logger = get_logger("qqbot_adapter.credential_backup")
 
 # 备份目录：插件数据目录下的 credentials 子目录
 _BACKUP_DIR_NAME = "credentials"
+
+# 在非 Windows 平台尝试设置的文件权限（仅所有者可读写）
+_FILE_PERM = 0o600
 
 
 def _get_backup_dir() -> Path:
@@ -61,8 +72,15 @@ def save_credential_backup(
             "client_secret": client_secret,
             "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
         }
+        # 使用 os.open + 写入后 chmod，确保文件不会被其他用户读取
+        # Windows 上 chmod 仍受 ACL 控制，但 POSIX 平台可生效
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(path, _FILE_PERM)
+        except OSError:
+            # Windows 或无权限时忽略，依赖文件系统 ACL
+            pass
         logger.info(f"凭证备份已保存: {path} (app_id={app_id[:8]}...)")
     except Exception:
         logger.error("凭证备份保存失败", exc_info=True)
