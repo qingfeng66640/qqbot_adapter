@@ -23,6 +23,7 @@ import websockets
 from websockets.asyncio.client import ClientConnection
 
 from src.app.plugin_system.api.log_api import get_logger
+from src.kernel.concurrency import get_task_manager
 
 logger = get_logger("qqbot_adapter.gateway")
 
@@ -240,7 +241,6 @@ class GatewayConnection:
         logger.info("WebSocket 连接已建立")
 
         # 启动监听循环（使用 task_manager 管理任务）
-        from src.kernel.concurrency import get_task_manager
         tm = get_task_manager()
         self._listen_task = tm.create_task(self._listen_loop(), name="qqbot_gateway_listen")
 
@@ -273,9 +273,9 @@ class GatewayConnection:
                 logger.error(f"已达到最大重连次数 {self._max_reconnect_attempts}，停止重连")
                 break
 
-            # 指数退避 + jitter: min(30s, base * 2^min(attempt,5)) + random(0, base/2)
-            # base 由 config.connection.reconnect_interval 控制（默认 5s）
-            base = self._reconnect_interval if self._reconnect_interval > 0 else 5.0
+            # 指数退避 + jitter: min(30s, base * 2^min(attempt-1,5)) + random(0, base/2)
+            # base 由 config.connection.reconnect_interval 控制（默认 5s，配置 ge=1.0 保证 >0）
+            base = self._reconnect_interval
             wait_time = min(30.0, base * (2 ** min(attempt - 1, 5))) + random.uniform(0, base / 2)
             logger.info(f"将在 {wait_time:.1f} 秒后重连（第 {attempt} 次）...")
             await asyncio.sleep(wait_time)
@@ -316,6 +316,10 @@ class GatewayConnection:
     async def _listen_loop(self) -> None:
         """WebSocket 消息监听循环。"""
         try:
+            if self._ws is None:
+                # stop() 并发清空 _ws 时不应进入此处，但防御性检查避免 AttributeError
+                logger.warning("_listen_loop 启动时 _ws 已为 None")
+                return
             async for raw in self._ws:
                 if not self._running:
                     break
@@ -380,7 +384,6 @@ class GatewayConnection:
             await self._send_identify()
 
         # 启动心跳循环（首心跳带 jitter 防止惊群和超时）
-        from src.kernel.concurrency import get_task_manager
         tm = get_task_manager()
         self._heartbeat_task = tm.create_task(
             self._heartbeat_loop(interval_sec),
