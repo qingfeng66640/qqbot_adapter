@@ -22,7 +22,7 @@ from mofox_wire import CoreSink, MessageEnvelope
 from src.app.plugin_system.api.log_api import get_logger
 from src.core.components.base import BaseAdapter, BasePlugin
 from src.core.components.loader import register_plugin
-from src.kernel.concurrency import get_task_manager
+from src.kernel.concurrency import TaskInfo, get_task_manager
 
 from .config import QQBotAdapterConfig
 from .gateway import GatewayConnection
@@ -57,7 +57,7 @@ class QQBotAdapter(BaseAdapter):
     """
 
     adapter_name = "qqbot_adapter"
-    adapter_version = "1.0.0"
+    adapter_version = "1.3.0"
     adapter_description = "QQ 官方机器人适配器（小龙虾 Bot），基于 WebSocket OpCode 网关协议"
     platform = "qqbot"
 
@@ -77,7 +77,7 @@ class QQBotAdapter(BaseAdapter):
         self._token_mgr: TokenManager | None = None
         self._message_handler: MessageHandler | None = None
         self._send_handler: SendHandler | None = None
-        self._gateway_task: asyncio.Task[Any] | None = None
+        self._gateway_task: TaskInfo | None = None
         # 共享 HTTP 客户端：所有组件复用同一连接池，启用 keep-alive + HTTP/2
         self._http_client: httpx.AsyncClient | None = None
 
@@ -200,14 +200,16 @@ class QQBotAdapter(BaseAdapter):
             self._gateway = None
 
         # 取消后台网关任务
-        if self._gateway_task and not self._gateway_task.done():
+        if self._gateway_task and not self._gateway_task.is_done():
             self._gateway_task.cancel()
-            try:
-                await self._gateway_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.warning("网关任务取消时抛出异常", exc_info=True)
+            gateway_task = self._gateway_task.task
+            if gateway_task is not None:
+                try:
+                    await gateway_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.warning("网关任务取消时抛出异常", exc_info=True)
 
         # 停止 token 管理器
         if self._token_mgr:
@@ -250,7 +252,6 @@ class QQBotAdapter(BaseAdapter):
             d=d,
             platform=self.platform,
             features_config=config.features,
-            full_config=config,
             account_id="default",
         )
 
@@ -396,7 +397,7 @@ class QQBotAdapterPlugin(BasePlugin):
     """QQ 小龙虾 Bot 适配器插件"""
 
     plugin_name = "qqbot_adapter"
-    plugin_version = "1.0.0"
+    plugin_version = "1.3.0"
     plugin_description = "对接腾讯 QQ 官方机器人（小龙虾 Bot），支持 AppID + AppSecret 认证"
     configs = [QQBotAdapterConfig]
 

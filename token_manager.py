@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from src.app.plugin_system.api.log_api import get_logger
-from src.kernel.concurrency import get_task_manager
+from src.kernel.concurrency import TaskInfo, get_task_manager
 
 logger = get_logger("qqbot_adapter.token")
 
@@ -36,7 +36,7 @@ class TokenManager:
         self._http_client = http_client
         self._access_token: str = ""
         self._expires_at: float = 0  # Unix timestamp
-        self._refresh_task: asyncio.Task[Any] | None = None
+        self._refresh_task: TaskInfo | None = None
         self._running = False
         # 并发刷新锁：所有 token 状态变更（读-改-写）均在此锁保护下进行，
         # 防止 _refresh_loop 与 ensure_token 并发触发 fetch_token
@@ -161,12 +161,14 @@ class TokenManager:
     async def stop(self) -> None:
         """停止 token 管理器"""
         self._running = False
-        if self._refresh_task and not self._refresh_task.done():
+        if self._refresh_task and not self._refresh_task.is_done():
             self._refresh_task.cancel()
-            try:
-                await self._refresh_task
-            except asyncio.CancelledError:
-                pass
+            refresh_task = self._refresh_task.task
+            if refresh_task is not None:
+                try:
+                    await refresh_task
+                except asyncio.CancelledError:
+                    pass
             self._refresh_task = None
         logger.info("Token 管理器已停止")
 
