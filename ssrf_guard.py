@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 from urllib.parse import urlparse
@@ -45,8 +46,16 @@ def _is_in_private_networks(addr: ipaddress._BaseAddress) -> bool:
     return False
 
 
-def is_private_url(url: str) -> bool:
+def _resolve_hostname(hostname: str) -> list[str]:
+    """同步 DNS 解析，返回所有解析到的 IP 字符串。"""
+    resolved = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC)
+    return [sockaddr[0] for _, _, _, _, sockaddr in resolved]
+
+
+async def is_private_url(url: str) -> bool:
     """检查 URL 是否指向内网/私有地址。
+
+    DNS 解析走 `asyncio.to_thread`，避免阻塞事件循环。
 
     Args:
         url: 要检查的 URL
@@ -60,7 +69,7 @@ def is_private_url(url: str) -> bool:
         if not hostname:
             return True  # 无效 URL，保守阻止
 
-        # 先检查是否是内网 IP
+        # 先检查是否是内网 IP（字面量）
         try:
             addr = ipaddress.ip_address(hostname)
             if _is_in_private_networks(addr):
@@ -71,11 +80,10 @@ def is_private_url(url: str) -> bool:
             # 不是 IP，是域名 — 需要 DNS 解析
             pass
 
-        # DNS 解析并检查解析后的 IP
+        # DNS 解析（同步 socket.getaddrinfo 包装到线程池，避免阻塞事件循环）
         try:
-            resolved = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC)
-            for _, _, _, _, sockaddr in resolved:
-                addr_str = sockaddr[0]
+            addr_strs = await asyncio.to_thread(_resolve_hostname, hostname)
+            for addr_str in addr_strs:
                 try:
                     addr = ipaddress.ip_address(addr_str)
                     if _is_in_private_networks(addr):

@@ -395,8 +395,8 @@ class SendHandler:
         # 判断是 URL 还是 base64
         is_base64 = not str(media_url).startswith("http")
 
-        # 外部 URL 需要 SSRF 检查
-        if not is_base64 and isinstance(media_url, str) and is_private_url(media_url):
+        # 外部 URL 需要 SSRF 检查（DNS 解析已异步化）
+        if not is_base64 and isinstance(media_url, str) and await is_private_url(media_url):
             logger.warning(f"SSRF 检查阻止上传: {str(media_url)[:100]}")
             return
 
@@ -676,9 +676,9 @@ class SendHandler:
             对外 error 信息做白名单过滤，详细错误只进日志。
         """
         try:
-            # 外部 URL 需要 SSRF 检查（与 _send_media_message 对齐）
+            # 外部 URL 需要 SSRF 检查（与 _send_media_message 对齐，DNS 解析已异步化）
             is_url = image_data.startswith("http")
-            if is_url and is_private_url(image_data):
+            if is_url and await is_private_url(image_data):
                 logger.warning(f"SSRF 检查阻止主动上传: {image_data[:100]}")
                 return {"success": False, "error": "URL 未通过 SSRF 检查"}
 
@@ -707,7 +707,12 @@ class SendHandler:
             upload_resp = await self._post_api(upload_url, headers, upload_body)
             file_info = upload_resp.get("file_info", "")
             if not file_info:
-                logger.error("主动图片发送失败：响应缺少 file_info, resp=%s", upload_resp)
+                # 不输出完整 upload_resp（可能含 QQ 内部 trace），仅记关键字段
+                logger.error(
+                    "主动图片发送失败：响应缺少 file_info, code=%s, message=%s",
+                    upload_resp.get("code", "") if isinstance(upload_resp, dict) else "",
+                    str(upload_resp.get("message", ""))[:120] if isinstance(upload_resp, dict) else "",
+                )
                 return {"success": False, "error": "媒体上传失败"}
 
             # 发送 media 消息
