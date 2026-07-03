@@ -606,7 +606,7 @@ class SendHandler:
 
         Args:
             url: 完整的 API URL
-            headers: 请求头（会就地修改 Authorization 字段）
+            headers: 请求头（不会就地修改，401 重试时用副本）
             body: 请求体
 
         Returns:

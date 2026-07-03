@@ -328,7 +328,7 @@ async def _upload_prepare(
         "md5_10m": hashes["md5_10m"],
     }
 
-    logger.info(f">>> upload_prepare: {path} (type={file_type}, size={_format_file_size(file_size)})")
+    logger.info(f"upload_prepare: {path} (type={file_type}, size={_format_file_size(file_size)})")
     return await _api_request(base_url, token, "POST", path, http_client, body)
 
 
