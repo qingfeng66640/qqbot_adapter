@@ -36,7 +36,8 @@ class MessageHandler:
     支持单聊 (C2C_MESSAGE_CREATE) 和群聊消息 (GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE)。
     支持按钮交互事件 (INTERACTION_CREATE) 的基本 ACK。
 
-    QQ Bot 消息 payload 的 author 字段中包含 username，可直接提取使用。
+    群聊事件 author.username 可直接使用；C2C 事件不返回 username，
+    需通过 `get_user_nickname` 跨场景查找（手动映射 > 群聊学习 > 兜底）。
 
     注意：命令路由完全交给 MoFox 框架的 distributor → CommandManager 统一识别和
     权限检查。本处理器不在入队前拦截 / 开头的消息，也不做任何命令旁路逻辑。
@@ -49,7 +50,8 @@ class MessageHandler:
             token_provider: 可选，async callable 返回 access_token。
                            用于 INTERACTION_CREATE ACK 等场景。
             http_client: 共享的 httpx.AsyncClient（由 QQBotAdapter 注入），
-                        用于下载附件与发送 ACK。None 时回退到独立 client（仅测试用）。
+                        用于下载附件与发送 ACK。None 时回退到独立 client
+                       （仅用于单元测试，生产路径由 plugin 注入共享 client）。
         """
         self._token_provider = token_provider
         self._http_client = http_client
@@ -60,8 +62,8 @@ class MessageHandler:
         d: dict[str, Any],
         platform: str,
         features_config: Any,
-        full_config: Any = None,
         account_id: str = "default",
+        _full_config: Any = None,
     ) -> MessageEnvelope | None:
         """将 QQ Bot 事件转换为 MessageEnvelope。
 
@@ -70,8 +72,8 @@ class MessageHandler:
             d: 事件数据
             platform: 平台标识
             features_config: 功能特性配置
-            full_config: 可选，完整插件配置（保留参数，当前未使用）
             account_id: 账号 ID
+            _full_config: 完整插件配置（私有保留参数，当前未使用）
 
         Returns:
             MessageEnvelope | None: 转换后的消息信封，不需要处理时返回 None
@@ -319,8 +321,6 @@ class MessageHandler:
             t=t,
             mentions=mentions,
             features_config=features_config,
-            content=content,
-            sender_id=member_openid,
         )
         if gate_result == "skip":
             return None
@@ -576,27 +576,21 @@ class MessageHandler:
         t: str,
         mentions: list[dict[str, Any]],
         features_config: Any,
-        content: str = "",
-        sender_id: str = "",
     ) -> str:
-        """群消息门控：三层检查，返回 "pass" 或 "skip"。
+        """群消息门控：两层检查，返回 "pass" 或 "skip"。
 
         对照 openclaw-qqbot 的 resolveGroupMessageGate：
         1. ignoreOtherMentions: @了其他人但未@bot → skip
-        2. shouldBlock: 未授权控制命令 → 由 mofox permission_manager 统一处理
-           （适配器层不做命令授权，避免与框架权限系统重复或冲突）
-        3. requireMention: 需要@但未@ → skip
+        2. requireMention: 需要@但未@ → skip
 
-        命令路由完全交给 MoFox 框架的 distributor → CommandManager，适配器层不再做
-        任何命令识别或旁路逻辑。若用户希望未@bot 也能触发框架命令，可将
-        require_mention 设为 false。
+        命令授权（shouldBlock）由 mofox permission_manager 在 execute_command
+        阶段统一处理，适配器层不再做命令识别或旁路逻辑。若用户希望未@bot
+        也能触发框架命令，可将 require_mention 设为 false。
 
         Args:
             t: 事件类型
             mentions: @提及列表
             features_config: 功能特性配置
-            content: 消息文本（保留参数，当前未使用）
-            sender_id: 发送者 ID（保留参数，当前未使用）
 
         Returns:
             "pass" 放行 或 "skip" 跳过
@@ -610,11 +604,7 @@ class MessageHandler:
             logger.debug("群消息门控：ignoreOtherMentions — @了其他人但未@bot，跳过")
             return "skip"
 
-        # Layer 2: shouldBlock — 适配器层不做命令授权
-        # 命令授权由 mofox permission_manager 在 execute_command 阶段统一处理，
-        # 适配器层不再实现 shouldBlock，避免与框架权限系统重复或冲突。
-
-        # Layer 3: requireMention — 需要@才响应
+        # Layer 2: requireMention — 需要@才响应
         require_mention = getattr(features_config, "require_mention", True)
         if require_mention and not was_mentioned:
             logger.debug("群消息门控：requireMention — 未@机器人，跳过")
