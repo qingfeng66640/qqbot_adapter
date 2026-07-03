@@ -12,14 +12,20 @@
 
 ### 核心组件
 
-| 文件                 | 职责                                                         |
-| -------------------- | ------------------------------------------------------------ |
-| `plugin.py`          | QQBotAdapter 主类，管理插件生命周期与组件协调                |
-| `gateway.py`         | WebSocket OpCode 网关连接，含握手/心跳/断线恢复/intents 降级 |
-| `token_manager.py`   | access_token 获取与后台定时刷新                              |
-| `message_handler.py` | QQ Dispatch 事件 → MessageEnvelope 转换                      |
-| `send_handler.py`    | MessageEnvelope → QQ REST API 发送，含被动回复优化           |
-| `config.py`          | 4-section 配置定义（Bot/连接/功能特性）                      |
+| 文件                    | 职责                                                                              |
+| ----------------------- | --------------------------------------------------------------------------------- |
+| `plugin.py`             | QQBotAdapter 主类，管理插件生命周期与组件协调                                     |
+| `gateway.py`            | WebSocket OpCode 网关连接，含握手/心跳/断线恢复/intents 降级                      |
+| `token_manager.py`      | access_token 获取与后台定时刷新                                                   |
+| `message_handler.py`    | QQ Dispatch 事件 → MessageEnvelope 转换                                           |
+| `send_handler.py`       | MessageEnvelope → QQ REST API 发送，含被动回复优化                                |
+| `streaming.py`          | C2C 流式消息控制器（打字机效果）                                                  |
+| `chunked_upload.py`     | 大文件分片上传                                                                    |
+| `known_users.py`        | 已知用户持久化存储（storage_api），支持跨场景昵称查找                             |
+| `ssrf_guard.py`         | SSRF 防护（URL 解析 + 内网 IP 检测）                                              |
+| `credential_backup.py`  | 凭证热重载备份                                                                    |
+| `service.py`            | QQBotService 对外服务接口                                                         |
+| `config.py`             | 5-section 配置定义（plugin/bot/connection/features/http）                        |
 
 ## 项目结构
 
@@ -27,12 +33,18 @@
 qqbot_adapter/
 ├── __init__.py              # 包标识
 ├── manifest.json            # 插件清单
-├── config.py                # 配置定义
-├── plugin.py                # 主插件文件（BaseAdapter 实现）
+├── config.py                # 5-section 配置定义
+├── plugin.py                # 主插件文件（BaseAdapter + BasePlugin 实现）
+├── service.py               # QQBotService 对外服务
 ├── gateway.py               # WebSocket 网关连接管理
 ├── token_manager.py         # Token 获取与刷新
 ├── message_handler.py       # 入站消息转换
-└── send_handler.py          # 出站消息发送
+├── send_handler.py          # 出站消息发送
+├── streaming.py             # C2C 流式消息
+├── chunked_upload.py        # 大文件分片上传
+├── known_users.py           # 已知用户存储
+├── ssrf_guard.py            # SSRF 防护
+└── credential_backup.py     # 凭证备份
 ```
 
 ## 快速开始
@@ -62,6 +74,9 @@ shard_count = 1
 [features]
 enable_group_message = true
 enable_c2c_message = true
+
+[http]
+http2 = true              # 启用 HTTP/2（需 h2 包，框架自动安装）
 
 [plugin]
 enabled = true
@@ -122,15 +137,32 @@ private_list = ["用户openid1"]
 ban_user_id = ["违规用户openid"]
 ```
 
-| 参数                   | 类型   | 默认值        | 说明                |
-| ---------------------- | ------ | ------------- | ------------------- |
-| `group_list_type`      | string | `"blacklist"` | 群聊过滤模式        |
-| `group_list`           | list   | `[]`          | 群聊 openid 列表    |
-| `private_list_type`    | string | `"blacklist"` | 私聊过滤模式        |
-| `private_list`         | list   | `[]`          | 用户 openid 列表    |
-| `ban_user_id`          | list   | `[]`          | 全局封禁用户 openid |
-| `enable_group_message` | bool   | `true`        | 启用群聊消息        |
-| `enable_c2c_message`   | bool   | `true`        | 启用单聊消息        |
+| 参数                      | 类型   | 默认值        | 说明                                        |
+| ------------------------- | ------ | ------------- | ------------------------------------------- |
+| `group_list_type`         | string | `"blacklist"` | 群聊过滤模式                                |
+| `group_list`              | list   | `[]`          | 群聊 openid 列表                            |
+| `private_list_type`       | string | `"blacklist"` | 私聊过滤模式                                |
+| `private_list`            | list   | `[]`          | 用户 openid 列表                            |
+| `ban_user_id`             | list   | `[]`          | 全局封禁用户 openid                         |
+| `enable_group_message`    | bool   | `true`        | 启用群聊消息                                |
+| `enable_c2c_message`      | bool   | `true`        | 启用单聊消息                                |
+| `debug_log_raw_payload`   | bool   | `false`       | 调试：打印原始 payload                      |
+| `require_mention`         | bool   | `true`        | 群聊是否需要 @机器人才响应                  |
+| `ignore_other_mentions`   | bool   | `false`       | @了其他用户（非bot）时是否丢弃              |
+| `streaming`               | bool   | `false`       | 启用流式消息（仅 C2C，需手动触发）          |
+| `user_alias_map`          | list   | `[]`          | 手动用户名映射，格式 `openid:昵称`          |
+
+#### 用户名映射
+
+QQ 官方 C2C 事件不返回 `username`，私聊消息默认显示 `QQ用户_{openid前8位}`。可通过两种方式改善：
+
+```toml
+[features]
+# 手动映射（优先级最高）
+user_alias_map = ["0D0C972A218610FF683F81FAEE647A2F:qf"]
+```
+
+查找优先级：手动映射 > 群聊学习（自动存储群聊中收到的 username）> 前 8 位 openid 兜底。
 
 #### 常见场景配置
 
@@ -157,6 +189,19 @@ private_list_type = "blacklist"
 # 名单留空即可
 ```
 
+### [http] - HTTP 客户端配置
+
+各组件（TokenManager / SendHandler / MessageHandler / GatewayConnection / StreamingController / chunked_upload）共享同一组连接池参数。
+
+| 参数                       | 类型   | 默认值  | 说明                                                  |
+| -------------------------- | ------ | ------- | ----------------------------------------------------- |
+| `max_keepalive_connections`| int    | `20`    | 保持的空闲连接数上限                                  |
+| `max_connections`          | int    | `50`    | 总连接数上限（含活跃与空闲）                          |
+| `keepalive_expiry`         | float  | `30.0`  | 空闲连接保活时间（秒）                                |
+| `connect_timeout`          | float  | `10.0`  | 连接建立超时（秒）                                    |
+| `request_timeout`          | float  | `30.0`  | 默认请求超时（秒），部分长操作会单独覆盖              |
+| `http2`                    | bool   | `true`  | 启用 HTTP/2（需 h2 包，框架 deps_installer 自动安装）  |
+
 ### 被动回复机制
 
 收到消息 5 分钟内回复时，自动使用被动回复（带上 `msg_id`），绕过主动消息限频。超时后降级为主动消息发送。
@@ -179,11 +224,14 @@ private_list_type = "blacklist"
 ## 特性
 
 - **intents 自动降级**: 鉴权失败时按优先级逐位移除 intents，自动探测机器人实际权限
-- **指数退避重连**: `min(30s, 1.5s × 2^attempt) + random(0, 1.5s)` 防惊群
+- **指数退避重连**: `min(30s, reconnect_interval × 2^min(attempt-1,5)) + random(0, reconnect_interval/2)` 防惊群
 - **Token 自动刷新**: 过期前 60 秒自动获取新 token，利用新旧 token 共存窗口无间断运行
+- **共享 HTTP 客户端**: 所有组件复用同一 `httpx.AsyncClient`，启用 keep-alive + HTTP/2
 - **/gateway fallback**: 优先调用 /gateway 接口获取 WSS 地址，失败时降级到硬编码地址
 - **被动回复优先**: 5 分钟窗口内使用被动回复，绕过主动消息限频
 - **黑白名单过滤**: 支持群聊/私聊黑白名单和全局封禁列表
+- **私聊用户名映射**: 手动配置 + 群聊学习 + 前 8 位兜底
+- **SSRF 防护**: 下载附件前校验 URL，阻止访问内网 IP
 
 ## 注意事项
 
@@ -191,21 +239,18 @@ private_list_type = "blacklist"
 2. **正式环境**: 上线前需在 QQ 开放平台配置服务器 IP 白名单，并将 `env` 改为 `"production"`
 3. **Intents 权限**: 需要在 QQ 开放平台中订阅对应的事件权限，否则 WebSocket 鉴权会失败
 4. **platform 标识**: 使用 `"qqbot"` 而非 `"qq"`，避免与 OneBotAdapter 冲突导致消息路由错误
+5. **用户 ID**: QQ 官方不返回真实 QQ 号，使用 `user_openid`/`member_openid`（每个 Bot 看到的 ID 不同）
+6. **主动消息**: QQ 官方关闭了无限制主动回复，降级为 5 分钟窗口被动回复
 
 ## 依赖
 
 - Python >= 3.11
-- `websockets` - WebSocket 客户端
-- `httpx` - HTTP 客户端（Token 获取 + REST API 调用）
-- `mofox-wire` - MessageEnvelope 数据结构
-
-## 注意事项
-
-由于 QQbot 不支持直接获取用户ID，故使用返回的加密ID进行用户判定。
-同时 QQbot 关闭了主动回复功能，因此降低至被动回复。
+- `websockets>=12.0` - WebSocket 客户端
+- `httpx[http2]>=0.24.0` - HTTP 客户端（Token 获取 + REST API 调用，含 HTTP/2 支持）
+- `h2>=4.0.0` - HTTP/2 协议实现（http2=true 时必需）
 
 ---
 
 **作者**: qf  
-**版本**: 1.0.0  
+**版本**: 1.3.0  
 **许可证**: GPL-3.0
