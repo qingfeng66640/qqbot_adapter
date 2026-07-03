@@ -33,6 +33,8 @@ class TokenManager:
         self._expires_at: float = 0  # Unix timestamp
         self._refresh_task: asyncio.Task[Any] | None = None
         self._running = False
+        # 并发刷新锁：防止 _refresh_loop 失败重试期间多个协程同时触发 fetch_token
+        self._refresh_lock = asyncio.Lock()
 
     @property
     def access_token(self) -> str:
@@ -71,7 +73,8 @@ class TokenManager:
             expires_in = int(expires_in_raw) if isinstance(expires_in_raw, str) else expires_in_raw
 
             if not token:
-                raise RuntimeError(f"获取 access_token 失败，响应中没有 access_token: {data}")
+                # 不打印完整响应 data（可能含敏感字段），仅记录原因
+                raise RuntimeError("获取 access_token 失败：响应中没有 access_token")
 
             self._access_token = token
             self._expires_at = time.time() + expires_in
@@ -83,9 +86,11 @@ class TokenManager:
             return token
 
         except httpx.HTTPStatusError as e:
-            raise RuntimeError(f"获取 access_token HTTP 错误 ({e.response.status_code}): {e.response.text}") from e
+            # 不拼入完整 response.text（可能含内部 trace / 敏感字段），仅记状态码
+            raise RuntimeError(f"获取 access_token HTTP 错误 (status={e.response.status_code})") from e
         except Exception as e:
-            raise RuntimeError(f"获取 access_token 失败: {e}") from e
+            # 通用异常不暴露 e 的完整字符串
+            raise RuntimeError(f"获取 access_token 失败: {type(e).__name__}") from e
 
     async def _refresh_loop(self) -> None:
         """后台 token 刷新循环。
@@ -117,7 +122,14 @@ class TokenManager:
                 break
             except Exception:
                 logger.error("Token 刷新失败，30 秒后重试", exc_info=True)
-                await asyncio.sleep(30)
+                # stop() 期间不阻塞 30s：先检查 _running，再用短轮询等待
+                if not self._running:
+                    break
+                # 等待 30s，但每 1s 检查一次 _running，确保 stop() 能及时退出
+                for _ in range(30):
+                    if not self._running:
+                        break
+                    await asyncio.sleep(1)
 
     async def start(self) -> None:
         """启动 token 管理器（获取首个 token 并启动后台刷新）"""
@@ -150,9 +162,12 @@ class TokenManager:
     async def ensure_token(self) -> str:
         """确保有一个有效的 token，必要时刷新。
 
+        使用并发刷新锁，防止多个协程并发触发 fetch_token。
+
         Returns:
             str: 有效的 access_token
         """
-        if not self.is_token_valid():
-            await self.fetch_token()
-        return self._access_token
+        async with self._refresh_lock:
+            if not self.is_token_valid():
+                await self.fetch_token()
+            return self._access_token
