@@ -555,10 +555,12 @@ async def chunked_upload(
     # 创建任务列表
     tasks = [upload_part(part) for part in parts]
 
-    # 分批并发执行
+    # 分批并发执行（纳入 task_manager 统一追踪，便于 WatchDog 监控）
+    from src.kernel.concurrency import get_task_manager
+    tm = get_task_manager()
     for i in range(0, len(tasks), concurrency):
         batch = tasks[i : i + concurrency]
-        await asyncio.gather(*batch)
+        await tm.gather(*batch, group_name="qqbot_chunked_upload")
 
     logger.info(f"所有 {total_parts} 个分片上传完成，正在完成上传...")
 

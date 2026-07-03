@@ -46,6 +46,9 @@ def _get_backup_path(account_id: str) -> Path:
         account_id: 账户 ID（通常为 "default"）
     """
     safe_id = "".join(c for c in account_id if c.isalnum() or c in "._-")
+    if not safe_id:
+        # account_id 全特殊字符时回退到 "default"，避免文件名 ".json"
+        safe_id = "default"
     return _get_backup_dir() / f"{safe_id}.json"
 
 
@@ -72,15 +75,20 @@ def save_credential_backup(
             "client_secret": client_secret,
             "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
         }
-        # 使用 os.open + 写入后 chmod，确保文件不会被其他用户读取
-        # Windows 上 chmod 仍受 ACL 控制，但 POSIX 平台可生效
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        # 使用 os.open + os.fdopen 创建时即设权限，避免「写入到 chmod」之间的权限窗口
+        # POSIX 平台生效；Windows 上权限位仅影响只读标志，依赖 ACL
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(path, flags, _FILE_PERM)
         try:
-            os.chmod(path, _FILE_PERM)
-        except OSError:
-            # Windows 或无权限时忽略，依赖文件系统 ACL
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            # fdopen 失败时确保 fd 不泄漏
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
         logger.info(f"凭证备份已保存: {path} (app_id={app_id[:8]}...)")
     except Exception:
         logger.error("凭证备份保存失败", exc_info=True)

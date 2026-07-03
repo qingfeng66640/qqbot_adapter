@@ -19,13 +19,30 @@ _PRIVATE_NETWORKS = [
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),  # link-local
-    ipaddress.ip_network("0.0.0.0/8"),       # current network
-    ipaddress.ip_network("224.0.0.0/4"),     # multicast
-    ipaddress.ip_network("::1/128"),         # IPv6 loopback
-    ipaddress.ip_network("fe80::/10"),       # IPv6 link-local
-    ipaddress.ip_network("fc00::/7"),        # IPv6 unique local
+    ipaddress.ip_network("169.254.0.0/16"),   # link-local
+    ipaddress.ip_network("0.0.0.0/8"),        # current network
+    ipaddress.ip_network("224.0.0.0/4"),      # multicast
+    ipaddress.ip_network("100.64.0.0/10"),    # CGNAT（运营商级 NAT，云厂商常用作内部元数据服务）
+    ipaddress.ip_network("::1/128"),          # IPv6 loopback
+    ipaddress.ip_network("fe80::/10"),        # IPv6 link-local
+    ipaddress.ip_network("fc00::/7"),         # IPv6 unique local
 ]
+
+
+def _is_in_private_networks(addr: ipaddress._BaseAddress) -> bool:
+    """检查 IP 是否在内网/私有段内。
+
+    处理 IPv4-mapped IPv6 地址（如 ::ffff:10.0.0.1），
+    避免 IPv4 私有地址通过 IPv6 形式绕过检查。
+    """
+    # IPv4-mapped IPv6：转换为 IPv4 再判断
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+
+    for net in _PRIVATE_NETWORKS:
+        if addr in net:
+            return True
+    return False
 
 
 def is_private_url(url: str) -> bool:
@@ -46,10 +63,9 @@ def is_private_url(url: str) -> bool:
         # 先检查是否是内网 IP
         try:
             addr = ipaddress.ip_address(hostname)
-            for net in _PRIVATE_NETWORKS:
-                if addr in net:
-                    logger.warning(f"SSRF 检查阻止：内网 IP {hostname}, URL={url[:100]}")
-                    return True
+            if _is_in_private_networks(addr):
+                logger.warning(f"SSRF 检查阻止：内网 IP {hostname}, URL={url[:100]}")
+                return True
             return False
         except ValueError:
             # 不是 IP，是域名 — 需要 DNS 解析
@@ -62,13 +78,12 @@ def is_private_url(url: str) -> bool:
                 addr_str = sockaddr[0]
                 try:
                     addr = ipaddress.ip_address(addr_str)
-                    for net in _PRIVATE_NETWORKS:
-                        if addr in net:
-                            logger.warning(
-                                f"SSRF 检查阻止：域名 {hostname} 解析到内网 IP "
-                                f"{addr_str}, URL={url[:100]}"
-                            )
-                            return True
+                    if _is_in_private_networks(addr):
+                        logger.warning(
+                            f"SSRF 检查阻止：域名 {hostname} 解析到内网 IP "
+                            f"{addr_str}, URL={url[:100]}"
+                        )
+                        return True
                 except ValueError:
                     pass
         except socket.gaierror:
