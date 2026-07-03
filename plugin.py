@@ -21,6 +21,7 @@ from mofox_wire import CoreSink, MessageEnvelope
 from src.app.plugin_system.api.log_api import get_logger
 from src.core.components.base import BaseAdapter, BasePlugin
 from src.core.components.loader import register_plugin
+from src.kernel.concurrency import get_task_manager
 
 from .config import QQBotAdapterConfig
 from .gateway import GatewayConnection
@@ -153,7 +154,6 @@ class QQBotAdapter(BaseAdapter):
         gateway.set_dispatch_callback(on_dispatch)
 
         # 启动网关连接（在后台异步运行，使用 task_manager 管理）
-        from src.kernel.concurrency import get_task_manager
         tm = get_task_manager()
         self._gateway_task = tm.create_task(
             gateway.start(), name="qqbot_gateway"
@@ -290,7 +290,6 @@ class QQBotAdapter(BaseAdapter):
 
         gateway.set_dispatch_callback(on_dispatch)
 
-        from src.kernel.concurrency import get_task_manager
         tm = get_task_manager()
         self._gateway_task = tm.create_task(gateway.start(), name="qqbot_gateway_reconnect")
 
@@ -324,11 +323,8 @@ class QQBotAdapter(BaseAdapter):
         bot_user: dict[str, Any] = {}
         if self._gateway:
             # gateway._bot_user 在重连期间不会被清空（stop() 才清），
-            # 优先用实时数据，其次用缓存的旧 Ready 数据
-            if self._gateway.is_connected:
-                bot_user = self._gateway.bot_user
-            else:
-                bot_user = self._gateway.bot_user  # 重连期间保留旧值
+            # 实时或缓存数据均从 bot_user 读取
+            bot_user = self._gateway.bot_user
 
         bot_id = bot_user.get("id", "")
         if bot_id:
