@@ -30,9 +30,10 @@ class TokenManager:
     均在 `_refresh_lock` 保护下进行，确保同一时刻只有一个协程发起 token endpoint 请求。
     """
 
-    def __init__(self, app_id: str, app_secret: str) -> None:
+    def __init__(self, app_id: str, app_secret: str, http_client: httpx.AsyncClient) -> None:
         self._app_id = app_id
         self._app_secret = app_secret
+        self._http_client = http_client
         self._access_token: str = ""
         self._expires_at: float = 0  # Unix timestamp
         self._refresh_task: asyncio.Task[Any] | None = None
@@ -65,16 +66,15 @@ class TokenManager:
         logger.info("正在获取 QQ Bot access_token...")
 
         try:
-            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-                response = await client.post(
-                    TOKEN_URL,
-                    json={
-                        "appId": self._app_id,
-                        "clientSecret": self._app_secret,
-                    },
-                )
-                response.raise_for_status()
-                data = response.json()
+            response = await self._http_client.post(
+                TOKEN_URL,
+                json={
+                    "appId": self._app_id,
+                    "clientSecret": self._app_secret,
+                },
+            )
+            response.raise_for_status()
+            data = response.json()
 
             token = data.get("access_token", "")
             expires_in_raw = data.get("expires_in", 7200)
@@ -88,8 +88,9 @@ class TokenManager:
             self._expires_at = time.time() + expires_in
 
             logger.info(
-                f"QQ Bot access_token 获取成功，有效期 {expires_in} 秒，"
-                f"将在 {time.strftime('%H:%M:%S', time.localtime(self._expires_at))} 过期"
+                "QQ Bot access_token 获取成功，有效期 %s 秒，将在 %s 过期",
+                expires_in,
+                time.strftime("%H:%M:%S", time.localtime(self._expires_at)),
             )
             return token
 
@@ -116,11 +117,11 @@ class TokenManager:
                         continue
                     remaining = self._expires_at - time.time()
                     if remaining <= REFRESH_BEFORE_EXPIRY:
-                        logger.info(f"Token 即将过期（剩余 {remaining:.0f} 秒），正在刷新...")
+                        logger.info("Token 即将过期（剩余 %.0f 秒），正在刷新...", remaining)
                         await self.fetch_token()
                         continue
                     wait_time = max(remaining - REFRESH_BEFORE_EXPIRY, 1)
-                    logger.debug(f"距离 token 刷新还有 {wait_time:.0f} 秒")
+                    logger.debug("距离 token 刷新还有 %.0f 秒", wait_time)
 
                 if wait_time is not None:
                     await asyncio.sleep(wait_time)
