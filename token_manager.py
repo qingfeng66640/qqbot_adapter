@@ -78,7 +78,11 @@ class TokenManager:
 
             token = data.get("access_token", "")
             expires_in_raw = data.get("expires_in", 7200)
-            expires_in = int(expires_in_raw) if isinstance(expires_in_raw, str) else expires_in_raw
+            try:
+                expires_in = int(expires_in_raw)
+            except (TypeError, ValueError):
+                # API 返回 null / 缺失 / 非数字字符串时回退到默认值
+                expires_in = 7200
 
             if not token:
                 # 不打印完整响应 data（可能含敏感字段），仅记录原因
@@ -88,9 +92,8 @@ class TokenManager:
             self._expires_at = time.time() + expires_in
 
             logger.info(
-                "QQ Bot access_token 获取成功，有效期 %s 秒，将在 %s 过期",
-                expires_in,
-                time.strftime("%H:%M:%S", time.localtime(self._expires_at)),
+                f"QQ Bot access_token 获取成功，有效期 {expires_in} 秒，"
+                f"将在 {time.strftime('%H:%M:%S', time.localtime(self._expires_at))} 过期"
             )
             return token
 
@@ -98,8 +101,8 @@ class TokenManager:
             # 不拼入完整 response.text（可能含内部 trace / 敏感字段），仅记状态码
             raise RuntimeError(f"获取 access_token HTTP 错误 (status={e.response.status_code})") from e
         except Exception as e:
-            # 通用异常不暴露 e 的完整字符串
-            raise RuntimeError(f"获取 access_token 失败: {type(e).__name__}") from e
+            # 保留异常消息以便排查（TypeError 等异常消息本身不含敏感字段）
+            raise RuntimeError(f"获取 access_token 失败: {type(e).__name__}: {e}") from e
 
     async def _refresh_loop(self) -> None:
         """后台 token 刷新循环。
@@ -117,11 +120,11 @@ class TokenManager:
                         continue
                     remaining = self._expires_at - time.time()
                     if remaining <= REFRESH_BEFORE_EXPIRY:
-                        logger.info("Token 即将过期（剩余 %.0f 秒），正在刷新...", remaining)
+                        logger.info(f"Token 即将过期（剩余 {remaining} 秒），正在刷新...")
                         await self.fetch_token()
                         continue
                     wait_time = max(remaining - REFRESH_BEFORE_EXPIRY, 1)
-                    logger.debug("距离 token 刷新还有 %.0f 秒", wait_time)
+                    logger.debug(f"距离 token 刷新还有 {wait_time} 秒")
 
                 if wait_time is not None:
                     await asyncio.sleep(wait_time)
