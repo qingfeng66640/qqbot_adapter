@@ -485,14 +485,11 @@ class GatewayConnection:
                     "所有 intents 均不可用，机器人可能未上线或无权限。"
                     " 请检查 QQ 开放平台的应用状态和 intents 订阅配置。"
                 )
-                # 停止重连
+                # 停止重连：仅置 _running=False 与清空 _ws 引用，
+                # 不在此调用 _ws.close()，统一由 stop() 负责关闭，
+                # 避免与 stop() 的 close 重复（_ws 已关闭时再次 close 会抛异常）
                 self._running = False
-                if self._ws:
-                    try:
-                        await self._ws.close()
-                    except Exception:
-                        pass
-                    self._ws = None
+                self._ws = None
 
     async def _send_identify(self) -> None:
         """发送 OpCode 2 Identify"""
