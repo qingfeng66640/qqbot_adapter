@@ -4,7 +4,7 @@
 让外部插件可以主动发送 QQ 消息、查询已知用户等。
 
 依赖：
-- 插件层注入：QQBotAdapter 实例（通过 plugin._adapter 引用）
+- 插件层注入：QQBotAdapter 实例（通过 plugin.adapter 公共属性引用）
 """
 from __future__ import annotations
 
@@ -22,7 +22,8 @@ class QQBotService(BaseService):
     提供主动消息发送、已知用户查询、流式发送等能力。
     其他插件可通过 service_manager 获取本服务后调用。
 
-    所有发送能力均通过 SendHandler 的公共方法调用，不访问其私有成员。
+    所有适配器能力均通过 QQBotAdapter 的公共属性（send_handler / gateway）
+    访问，不访问其私有成员。
     """
 
     service_name = "qqbot"
@@ -35,16 +36,23 @@ class QQBotService(BaseService):
         Returns:
             QQBotAdapter 实例；若适配器尚未加载或已卸载，返回 None
         """
-        # QQBotAdapterPlugin.__init__ 已声明 _adapter 并在 on_adapter_loaded 注入
-        return getattr(self.plugin, "_adapter", None)
+        # 优先走公共属性 adapter，回退到 _adapter 以兼容旧版
+        return getattr(self.plugin, "adapter", None) or getattr(self.plugin, "_adapter", None)
 
     def _get_send_handler(self) -> Any:
         """获取 SendHandler 实例。"""
         adapter = self._get_adapter()
         if adapter is None:
             return None
-        # SendHandler 是适配器的公共属性之一，但用 getattr 防御性访问
-        return getattr(adapter, "_send_handler", None)
+        # 走公共属性 send_handler（QQBotAdapter 已暴露）
+        return getattr(adapter, "send_handler", None) or getattr(adapter, "_send_handler", None)
+
+    def _get_gateway(self) -> Any:
+        """获取 GatewayConnection 实例。"""
+        adapter = self._get_adapter()
+        if adapter is None:
+            return None
+        return getattr(adapter, "gateway", None) or getattr(adapter, "_gateway", None)
 
     # ============ 已知用户查询 ============
 
@@ -62,9 +70,9 @@ class QQBotService(BaseService):
         Returns:
             用户记录列表
         """
-        from .known_users import list_known_users
+        from .known_users import list_known_users_async
 
-        return list_known_users(
+        return await list_known_users_async(
             account_id="default",
             user_type=user_type,
             sort_by_last_seen=True,
@@ -85,15 +93,15 @@ class QQBotService(BaseService):
         Returns:
             用户记录 dict 或 None
         """
-        from .known_users import get_known_user
+        from .known_users import get_known_user_async
 
-        return get_known_user("default", user_type, openid)
+        return await get_known_user_async("default", user_type, openid)
 
     async def get_known_users_stats(self) -> dict[str, int]:
         """获取已知用户统计。"""
-        from .known_users import get_known_users_stats
+        from .known_users import get_known_users_stats_async
 
-        return get_known_users_stats("default")
+        return await get_known_users_stats_async("default")
 
     async def remove_known_user(
         self,
@@ -101,9 +109,9 @@ class QQBotService(BaseService):
         openid: str,
     ) -> bool:
         """删除指定已知用户。"""
-        from .known_users import remove_known_user
+        from .known_users import remove_known_user_async
 
-        return remove_known_user("default", user_type, openid)
+        return await remove_known_user_async("default", user_type, openid)
 
     # ============ 主动消息发送 ============
 
@@ -212,10 +220,10 @@ class QQBotService(BaseService):
         if adapter is None:
             return {"connected": False, "error": "适配器未初始化"}
 
-        gateway = getattr(adapter, "_gateway", None)
+        gateway = self._get_gateway()
         bot_user = gateway.bot_user if gateway else {}
 
-        send_handler = getattr(adapter, "_send_handler", None)
+        send_handler = self._get_send_handler()
         env = getattr(send_handler, "env", "") if send_handler else ""
 
         return {

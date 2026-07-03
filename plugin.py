@@ -13,7 +13,7 @@
 """
 from __future__ import annotations
 
-import logging
+import asyncio
 from typing import Any, cast
 
 from mofox_wire import CoreSink, MessageEnvelope
@@ -29,10 +29,6 @@ from .message_handler import MessageHandler
 from .send_handler import SendHandler
 from .credential_backup import save_credential_backup
 from .service import QQBotService
-
-# 抑制 httpx/httpcore 的 SSL INFO/DEBUG 日志（避免刷屏 "SSL connection is closed"）
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = get_logger("qqbot_adapter")
 
@@ -79,7 +75,24 @@ class QQBotAdapter(BaseAdapter):
         self._token_mgr: TokenManager | None = None
         self._message_handler: MessageHandler | None = None
         self._send_handler: SendHandler | None = None
-        self._gateway_task: Any = None
+        self._gateway_task: asyncio.Task[Any] | None = None
+
+    # ============ 公共访问器（供 QQBotService 等外部组件使用） ============
+
+    @property
+    def send_handler(self) -> SendHandler | None:
+        """返回出站消息处理器（公共属性，避免外部访问私有 _send_handler）。"""
+        return self._send_handler
+
+    @property
+    def gateway(self) -> GatewayConnection | None:
+        """返回网关连接（公共属性，避免外部访问私有 _gateway）。"""
+        return self._gateway
+
+    @property
+    def token_manager(self) -> TokenManager | None:
+        """返回 token 管理器（公共属性）。"""
+        return self._token_mgr
 
     async def on_adapter_loaded(self) -> None:
         """适配器加载时的初始化。
@@ -168,8 +181,10 @@ class QQBotAdapter(BaseAdapter):
             self._gateway_task.cancel()
             try:
                 await self._gateway_task
-            except Exception:
+            except asyncio.CancelledError:
                 pass
+            except Exception:
+                logger.warning("网关任务取消时抛出异常", exc_info=True)
 
         # 停止 token 管理器
         if self._token_mgr:
@@ -352,6 +367,11 @@ class QQBotAdapterPlugin(BasePlugin):
         super().__init__(config)
         # _adapter 由 loader 在实例化 QQBotAdapter 后注入
         self._adapter: QQBotAdapter | None = None
+
+    @property
+    def adapter(self) -> QQBotAdapter | None:
+        """返回 QQBotAdapter 实例（公共属性，供 Service 等外部组件使用）。"""
+        return self._adapter
 
     def get_components(self) -> list[type]:
         """获取插件内所有组件类。
