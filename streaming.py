@@ -46,12 +46,14 @@ class StreamingController:
         user_openid: str,
         event_id: str,
         msg_id: str,
+        http_client: httpx.AsyncClient,
     ) -> None:
         self._token = token_provider
         self._base_url = base_url
         self._user_openid = user_openid
         self._event_id = event_id
         self._msg_id = msg_id
+        self._http_client = http_client
 
         # 状态
         self._stream_msg_id: str | None = None
@@ -104,11 +106,10 @@ class StreamingController:
                 "Authorization": f"QQBot {token}",
                 "Content-Type": "application/json",
             }
-            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
-                data = resp.json() if resp.content else {}
-                return (data.get("ext_info") or {}).get("ref_idx")
+            resp = await self._http_client.post(url, headers=headers, json=body, timeout=10.0)
+            resp.raise_for_status()
+            data = resp.json() if resp.content else {}
+            return (data.get("ext_info") or {}).get("ref_idx")
         except Exception:
             return None
 
@@ -145,10 +146,9 @@ class StreamingController:
                 "Authorization": f"QQBot {token}",
                 "Content-Type": "application/json",
             }
-            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
-                data = resp.json() if resp.content else {}
+            resp = await self._http_client.post(url, headers=headers, json=body, timeout=30.0)
+            resp.raise_for_status()
+            data = resp.json() if resp.content else {}
 
             self._stream_msg_id = data.get("id", "") or body.get("stream_msg_id", "")
             self._last_full_text = clean_text
@@ -259,9 +259,8 @@ class StreamingController:
                     "Authorization": f"QQBot {token}",
                     "Content-Type": "application/json",
                 }
-                async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-                    resp = await client.post(url, headers=headers, json=body)
-                    resp.raise_for_status()
+                resp = await self._http_client.post(url, headers=headers, json=body, timeout=30.0)
+                resp.raise_for_status()
 
                 self._last_full_text = text
                 self._sent_length = len(text)
