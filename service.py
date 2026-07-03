@@ -157,7 +157,7 @@ class QQBotService(BaseService):
         initial_text: str,
         event_id: str = "",
         msg_id: str = "",
-    ) -> Any:
+    ) -> dict[str, Any]:
         """启动流式消息会话。
 
         Args:
@@ -167,21 +167,38 @@ class QQBotService(BaseService):
             msg_id: 原始消息 ID（可选，用于被动回复关联）
 
         Returns:
-            StreamingController 实例，失败返回 None
+            dict with success, controller, error。
+            success=True 时 controller 为 StreamingController 实例，
+            success=False 时 controller 为 None。
         """
         send_handler = self._get_send_handler()
         if send_handler is None:
-            return None
+            return {"success": False, "controller": None, "error": "SendHandler 未初始化"}
 
         if not event_id:
             event_id = msg_id or user_openid
 
-        return await send_handler.send_stream(
-            text=initial_text,
-            user_openid=user_openid,
-            event_id=event_id,
-            msg_id=msg_id,
-        )
+        try:
+            controller = await send_handler.send_stream(
+                text=initial_text,
+                user_openid=user_openid,
+                event_id=event_id,
+                msg_id=msg_id,
+            )
+            if controller is None:
+                return {
+                    "success": False,
+                    "controller": None,
+                    "error": "流式会话启动失败",
+                }
+            return {"success": True, "controller": controller, "error": None}
+        except Exception:
+            logger.error("start_streaming 失败", exc_info=True)
+            return {
+                "success": False,
+                "controller": None,
+                "error": "流式会话启动失败",
+            }
 
     # ============ 健康状态 ============
 

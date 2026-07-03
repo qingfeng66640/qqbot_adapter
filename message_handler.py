@@ -14,7 +14,7 @@ from mofox_wire.types import UserRole
 from src.app.plugin_system.api.log_api import get_logger
 
 from .ssrf_guard import is_private_url
-from .known_users import record_known_user
+from .known_users import record_known_user_async
 
 logger = get_logger("qqbot_adapter.message_handler")
 
@@ -74,19 +74,21 @@ class MessageHandler:
             MessageEnvelope | None: 转换后的消息信封，不需要处理时返回 None
         """
         if t == EVENT_C2C_MESSAGE_CREATE:
-            # 记录已知用户
+            # 记录已知用户（异步，不阻塞事件循环）
             author = d.get("author", {})
             user_openid = author.get("user_openid", "")
             if user_openid:
-                record_known_user(account_id, "c2c", user_openid, author.get("username", ""))
+                await record_known_user_async(
+                    account_id, "c2c", user_openid, author.get("username", "")
+                )
             return await self._handle_c2c_message(d, platform, features_config)
         elif t in (EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_MESSAGE_CREATE):
-            # 记录已知用户
+            # 记录已知用户（异步，不阻塞事件循环）
             author = d.get("author", {})
             member_openid = author.get("member_openid", "")
             group_openid = d.get("group_openid", "")
             if member_openid:
-                record_known_user(
+                await record_known_user_async(
                     account_id, "group", member_openid,
                     author.get("username", ""),
                     group_openid,

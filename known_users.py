@@ -5,9 +5,13 @@ JSON 文件持久化记录与机器人交互过的用户，
 用于主动消息、广播等场景。
 
 存储格式：每个用户一条记录，按 (account_id, type, openid) 唯一索引。
+
+注意：本模块的 _load/_save 是同步文件 I/O，调用方在 async 路径中
+应通过 record_known_user_async 等异步包装调用，避免阻塞事件循环。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -19,6 +23,9 @@ logger = get_logger("qqbot_adapter.known_users")
 
 # 存储目录
 _STORAGE_DIR_NAME = "data"
+
+# 文件写入锁，避免并发调用 _save 互相覆盖
+_save_lock = asyncio.Lock()
 
 
 def _get_storage_dir() -> Path:
@@ -75,7 +82,7 @@ def record_known_user(
     nickname: str = "",
     group_openid: str = "",
 ) -> None:
-    """记录一个已知用户（收到消息时调用）。
+    """记录一个已知用户（同步版本，谨慎在 async 路径直接调用）。
 
     Args:
         account_id: 账户 ID
@@ -105,6 +112,52 @@ def record_known_user(
 
     data[key] = entry
     _save(data)
+
+
+async def record_known_user_async(
+    account_id: str,
+    user_type: str,
+    openid: str,
+    nickname: str = "",
+    group_openid: str = "",
+) -> None:
+    """记录一个已知用户（异步版本，在 async 路径中使用）。
+
+    将同步文件 I/O 移到线程池执行，避免阻塞事件循环。
+    使用 asyncio.Lock 保证并发安全。
+
+    Args:
+        account_id: 账户 ID
+        user_type: "c2c" 或 "group"
+        openid: 用户 openid
+        nickname: 昵称
+        group_openid: 群 openid（仅群聊）
+    """
+    if not account_id or not openid:
+        return
+
+    async with _save_lock:
+        # _load + _save 包在锁里，避免并发覆盖
+        # to_thread 避免阻塞事件循环
+        data = await asyncio.to_thread(_load)
+
+        key = _make_key(account_id, user_type, openid)
+        now = time.time()
+
+        existing = data.get(key)
+        entry = {
+            "account_id": account_id,
+            "type": user_type,
+            "openid": openid,
+            "nickname": nickname or existing.get("nickname", "") if existing else nickname,
+            "first_seen": existing.get("first_seen", now) if existing else now,
+            "last_seen": now,
+        }
+        if group_openid:
+            entry["group_openid"] = group_openid
+
+        data[key] = entry
+        await asyncio.to_thread(_save, data)
 
 
 def get_known_user(account_id: str, user_type: str, openid: str) -> dict[str, Any] | None:
