@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, cast
 
+import httpx
 from mofox_wire import CoreSink, MessageEnvelope
 
 from src.app.plugin_system.api.log_api import get_logger
@@ -77,6 +78,8 @@ class QQBotAdapter(BaseAdapter):
         self._message_handler: MessageHandler | None = None
         self._send_handler: SendHandler | None = None
         self._gateway_task: asyncio.Task[Any] | None = None
+        # 共享 HTTP 客户端：所有组件复用同一连接池，启用 keep-alive + HTTP/2
+        self._http_client: httpx.AsyncClient | None = None
 
     # ============ 公共访问器（供 QQBotService 等外部组件使用） ============
 
@@ -116,26 +119,46 @@ class QQBotAdapter(BaseAdapter):
         # QQBotAdapterPlugin.__init__ 已声明 _adapter，此处直接赋值
         self.plugin._adapter = self
 
+        # 创建共享 HTTP 客户端（启用 keep-alive + HTTP/2，所有组件复用）
+        http_cfg = config.http
+        self._http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(http_cfg.request_timeout, connect=http_cfg.connect_timeout),
+            limits=httpx.Limits(
+                max_keepalive_connections=http_cfg.max_keepalive_connections,
+                max_connections=http_cfg.max_connections,
+                keepalive_expiry=http_cfg.keepalive_expiry,
+            ),
+            http2=http_cfg.http2,
+            trust_env=False,
+        )
+
         # 创建 Token 管理器
-        token_mgr = TokenManager(config.bot.app_id, config.bot.app_secret)
+        token_mgr = TokenManager(
+            config.bot.app_id, config.bot.app_secret, http_client=self._http_client,
+        )
         self._token_mgr = token_mgr
         await token_mgr.start()
 
         # 创建发送处理器
         self._send_handler = SendHandler(
             token_provider=token_mgr,
+            http_client=self._http_client,
             env=config.connection.env,
             bot_name=config.bot.bot_name,
         )
 
         # 创建消息处理器
-        self._message_handler = MessageHandler(token_provider=token_mgr.ensure_token)
+        self._message_handler = MessageHandler(
+            token_provider=token_mgr.ensure_token,
+            http_client=self._http_client,
+        )
 
         # 创建网关连接
         gateway = GatewayConnection(
             app_id=config.bot.app_id,
             token_provider=token_mgr.ensure_token,
             intents=config.connection.intents,
+            http_client=self._http_client,
             shard=(0, config.connection.shard_count),
             env=config.connection.env,
             reconnect_interval=config.connection.reconnect_interval,
@@ -190,6 +213,14 @@ class QQBotAdapter(BaseAdapter):
         if self._token_mgr:
             await self._token_mgr.stop()
             self._token_mgr = None
+
+        # 关闭共享 HTTP 客户端（释放连接池）
+        if self._http_client is not None and not self._http_client.is_closed:
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                logger.warning("HTTP 客户端关闭异常", exc_info=True)
+            self._http_client = None
 
         logger.info("QQ Bot 适配器已关闭")
 
@@ -272,11 +303,16 @@ class QQBotAdapter(BaseAdapter):
         if self._token_mgr:
             await self._token_mgr.ensure_token()
 
+        if self._http_client is None:
+            logger.error("HTTP 客户端未初始化，无法重连")
+            return
+
         # 重新创建网关连接
         gateway = GatewayConnection(
             app_id=config.bot.app_id,
             token_provider=self._token_mgr.ensure_token if self._token_mgr else _noop_token,
             intents=config.connection.intents,
+            http_client=self._http_client,
             shard=(0, config.connection.shard_count),
             env=config.connection.env,
             reconnect_interval=config.connection.reconnect_interval,
@@ -345,7 +381,13 @@ class QQBotAdapter(BaseAdapter):
 
 
 async def _noop_token() -> str:
-    """无操作 token 提供者（fallback）"""
+    """无操作 token 提供者（fallback）。
+
+    `_token_mgr` 缺失时降级使用。返回空串会导致后续请求 401，
+    仅供 `reconnect()` 在 token_mgr 已被 stop 的极端场景兜底，
+    正常运行路径不应走到这里。
+    """
+    logger.warning("token_manager 未初始化，_noop_token 返回空串，后续请求将 401")
     return ""
 
 
