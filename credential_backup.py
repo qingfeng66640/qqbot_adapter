@@ -89,7 +89,7 @@ def save_credential_backup(
             except OSError:
                 pass
             raise
-        logger.info("凭证备份已保存: %s (app_id=%s...)", path, app_id[:8])
+        logger.info(f"凭证备份已保存: {path} (app_id={app_id[:8]}...)")
     except Exception:
         logger.error("凭证备份保存失败", exc_info=True)
 
@@ -144,6 +144,6 @@ def clear_credential_backup(account_id: str) -> None:
         path = _get_backup_path(account_id)
         if path.exists():
             path.unlink()
-            logger.info("凭证备份已清除: %s", path)
+            logger.info(f"凭证备份已清除: {path}")
     except Exception:
         logger.error("凭证备份清除失败", exc_info=True)

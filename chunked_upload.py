@@ -328,7 +328,7 @@ async def _upload_prepare(
         "md5_10m": hashes["md5_10m"],
     }
 
-    logger.info(">>> upload_prepare: %s (type=%s, size=%s)", path, file_type, _format_file_size(file_size))
+    logger.info(f">>> upload_prepare: {path} (type={file_type}, size={_format_file_size(file_size)})")
     return await _api_request(base_url, token, "POST", path, http_client, body)
 
 
@@ -552,7 +552,7 @@ async def chunked_upload(
             upload_id, part_index, length, part_md5, http_client,
         )
 
-        logger.info("Part %s/%s: uploaded", part_index, total_parts)
+        logger.info(f"Part {part_index}/{total_parts}: uploaded")
 
         return 1, length
 
@@ -574,7 +574,7 @@ async def chunked_upload(
                     completed_parts, total_parts, uploaded_bytes, file_size,
                 ))
 
-    logger.info("所有 %s 个分片上传完成，正在完成上传...", total_parts)
+    logger.info(f"所有 {total_parts} 个分片上传完成，正在完成上传...")
 
     # 5. 完成文件上传
     token = await token_provider()

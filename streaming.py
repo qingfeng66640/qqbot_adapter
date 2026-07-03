@@ -113,10 +113,10 @@ class StreamingController:
             resp.raise_for_status()
             data = resp.json() if resp.content else {}
             ref_idx = (data.get("ext_info") or {}).get("ref_idx")
-            logger.debug("流式 input_notify 已发送: user=%s ref_idx=%s", self._user_openid, ref_idx)
+            logger.debug(f"流式 input_notify 已发送: user={self._user_openid} ref_idx={ref_idx}")
             return ref_idx
         except Exception:
-            logger.debug("流式 input_notify 发送失败: user=%s", self._user_openid, exc_info=True)
+            logger.debug(f"流式 input_notify 发送失败: user={self._user_openid}", exc_info=True)
             return None
 
     async def start(self, text: str) -> bool:
@@ -162,16 +162,11 @@ class StreamingController:
             self._stream_index = 1
             self.sent_chunks = 1
             self._last_flush_time = time.time()
-            logger.info(
-                "流式会话已启动: user=%s stream_msg_id=%s (首片长度=%d)",
-                self._user_openid, self._stream_msg_id, len(clean_text),
-            )
+            logger.info(f'流式会话已启动: user={self._user_openid} stream_msg_id={self._stream_msg_id} (首片长度={len(clean_text)})')
             return True
 
         except Exception:
-            logger.warning(
-                "流式会话启动失败: user=%s", self._user_openid, exc_info=True,
-            )
+            logger.warning(f'流式会话启动失败: user={self._user_openid}', exc_info=True)
             return False
 
     async def update(self, text: str) -> None:
@@ -283,28 +278,16 @@ class StreamingController:
 
                 if final:
                     self._is_done = True
-                    logger.info(
-                        "流式会话已终结: user=%s chunks=%d (DONE 已发送)",
-                        self._user_openid, self.sent_chunks,
-                    )
+                    logger.info(f'流式会话已终结: user={self._user_openid} chunks={self.sent_chunks} (DONE 已发送)')
                 else:
-                    logger.debug(
-                        "流式 flush 成功: user=%s index=%d sent_chunks=%d",
-                        self._user_openid, self._stream_index - 1, self.sent_chunks,
-                    )
+                    logger.debug(f'流式 flush 成功: user={self._user_openid} index={self._stream_index - 1} sent_chunks={self.sent_chunks}')
 
             except Exception:
                 if final:
                     self._is_done = True  # 失败也标记结束
-                    logger.warning(
-                        "流式终结分片发送失败: user=%s chunks=%d",
-                        self._user_openid, self.sent_chunks, exc_info=True,
-                    )
+                    logger.warning(f'流式终结分片发送失败: user={self._user_openid} chunks={self.sent_chunks}', exc_info=True)
                 else:
-                    logger.warning(
-                        "流式 flush 失败: user=%s index=%d",
-                        self._user_openid, self._stream_index, exc_info=True,
-                    )
+                    logger.warning(f'流式 flush 失败: user={self._user_openid} index={self._stream_index}', exc_info=True)
 
             finally:
                 self._pending_text = None

@@ -14,7 +14,7 @@ from mofox_wire.types import UserRole
 from src.app.plugin_system.api.log_api import get_logger
 
 from .ssrf_guard import is_private_url
-from .known_users import record_known_user
+from .known_users import get_user_nickname, record_known_user
 
 logger = get_logger("qqbot_adapter.message_handler")
 
@@ -84,7 +84,7 @@ class MessageHandler:
                 await record_known_user(
                     account_id, "c2c", user_openid, author.get("username", "")
                 )
-            return await self._handle_c2c_message(d, platform, features_config)
+            return await self._handle_c2c_message(d, platform, features_config, account_id)
         elif t in (EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_MESSAGE_CREATE):
             # 记录已知用户（异步，不阻塞事件循环）
             author = d.get("author", {})
@@ -101,27 +101,21 @@ class MessageHandler:
             await self._handle_interaction_create(d, features_config)
             return None
         elif t in (EVENT_FRIEND_ADD, EVENT_GROUP_ADD_ROBOT):
-            logger.info("收到系统事件: %s", t)
+            logger.info(f"收到系统事件: {t}")
             return None
         else:
             # 未处理的事件类型，debug 级别打印 payload 避免生产环境刷屏/泄露用户数据
             # 同时保留排查能力（debug_log_raw_payload 开启时仍 info 打印）
             if getattr(features_config, "debug_log_raw_payload", False):
-                logger.info(
-                    "未处理事件 (t=%s) 原始 payload:\n%s",
-                    t, json.dumps(d, ensure_ascii=False, indent=2),
-                )
+                logger.info(f'未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}')
             else:
-                logger.debug(
-                    "未处理事件 (t=%s) 原始 payload:\n%s",
-                    t, json.dumps(d, ensure_ascii=False, indent=2),
-                )
+                logger.debug(f'未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}')
             return None
 
     def _maybe_log_payload(self, d: dict[str, Any], t: str, features_config: Any) -> None:
         """如果开启了 debug_log_raw_payload 配置，打印原始 payload。"""
         if getattr(features_config, "debug_log_raw_payload", False):
-            logger.info("收到 %s 原始 payload:\n%s", t, json.dumps(d, ensure_ascii=False, indent=2))
+            logger.info(f"收到 {t} 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}")
 
     def _replace_mentions(self, content: str, mentions: list[dict[str, Any]]) -> str:
         """替换 content 中的 <@OPENID> 为可读格式 @<username：openid>。"""
@@ -223,6 +217,7 @@ class MessageHandler:
         d: dict[str, Any],
         platform: str,
         features_config: Any,
+        account_id: str = "default",
     ) -> MessageEnvelope | None:
         """处理单聊消息 (C2C_MESSAGE_CREATE)"""
         if not getattr(features_config, "enable_c2c_message", True):
@@ -230,7 +225,15 @@ class MessageHandler:
 
         author = d.get("author", {})
         user_openid = author.get("user_openid", "")
-        username = author.get("username", "") or f"QQ用户_{user_openid[:8]}"
+        # 私聊 username 通常为空（QQ 官方 C2C 事件不返回 username）
+        # 按优先级查找昵称：手动映射 > 群聊学习 > c2c 记录 > 前 8 位兜底
+        raw_username = author.get("username", "")
+        if raw_username:
+            username = raw_username
+        else:
+            manual_map = self._parse_alias_map(features_config)
+            learned = await get_user_nickname(account_id, user_openid, manual_map)
+            username = learned or f"QQ用户_{user_openid[:8]}"
         content = d.get("content", "")
         message_id = d.get("id", "")
         attachments = d.get("attachments") or []
@@ -248,7 +251,7 @@ class MessageHandler:
 
         # 检查封禁列表
         if self._is_user_banned(user_openid, features_config):
-            logger.debug("用户 %s 在封禁列表中，跳过消息", user_openid)
+            logger.debug(f"用户 {user_openid} 在封禁列表中，跳过消息")
             return None
 
         # 检查私聊黑白名单
@@ -333,7 +336,7 @@ class MessageHandler:
 
         # 检查封禁列表
         if self._is_user_banned(member_openid, features_config):
-            logger.debug("群成员 %s 在封禁列表中，跳过消息", member_openid)
+            logger.debug(f"群成员 {member_openid} 在封禁列表中，跳过消息")
             return None
 
         # 检查群聊黑白名单
@@ -460,10 +463,7 @@ class MessageHandler:
 
             else:
                 # 未知附件类型（如合并转发卡片）：记录类型名方便后续支持
-                logger.info(
-                    "未识别的附件类型: content_type=%r, filename=%s, url=%s",
-                    content_type, att.get("filename", ""), att_url[:80],
-                )
+                logger.info(f"未识别的附件类型: content_type={content_type}, filename={att.get('filename', '')}, url={att_url[:80]}")
                 segments.append({
                     "type": "unknown",
                     "data": {
@@ -492,7 +492,7 @@ class MessageHandler:
         try:
             # SSRF 检查（DNS 解析已异步化，不会阻塞事件循环）
             if await is_private_url(url):
-                logger.warning("SSRF 检查阻止下载: %s", url[:100])
+                logger.warning(f"SSRF 检查阻止下载: {url[:100]}")
                 return None
 
             # 共享 client（生产）或独立 client（测试回退）
@@ -505,7 +505,7 @@ class MessageHandler:
             data = response.content
             return base64.b64encode(data).decode("utf-8")
         except Exception:
-            logger.debug("下载资源失败: %s", url[:100])
+            logger.debug(f"下载资源失败: {url[:100]}")
             return None
 
     def _is_user_banned(self, user_id: str, features_config: Any) -> bool:
@@ -524,12 +524,12 @@ class MessageHandler:
         gid = str(group_openid)
         if group_list_type == "blacklist":
             if gid in group_list:
-                logger.debug("群聊 %s 在黑名单中，跳过", gid)
+                logger.debug(f"群聊 {gid} 在黑名单中，跳过")
                 return False
             return True
         else:  # whitelist
             if gid not in group_list:
-                logger.debug("群聊 %s 不在白名单中，跳过", gid)
+                logger.debug(f"群聊 {gid} 不在白名单中，跳过")
                 return False
             return True
 
@@ -544,14 +544,32 @@ class MessageHandler:
         uid = str(user_openid)
         if private_list_type == "blacklist":
             if uid in private_list:
-                logger.debug("用户 %s 在私聊黑名单中，跳过", uid)
+                logger.debug(f"用户 {uid} 在私聊黑名单中，跳过")
                 return False
             return True
         else:  # whitelist
             if uid not in private_list:
-                logger.debug("用户 %s 不在私聊白名单中，跳过", uid)
+                logger.debug(f"用户 {uid} 不在私聊白名单中，跳过")
                 return False
             return True
+
+    @staticmethod
+    def _parse_alias_map(features_config: Any) -> dict[str, str]:
+        """解析 config.features.user_alias_map 列表为 {openid: nickname} 字典。
+
+        列表项格式：openid:nickname（昵称可含冒号，仅按第一个冒号分割）
+        """
+        raw_list = getattr(features_config, "user_alias_map", []) or []
+        result: dict[str, str] = {}
+        for item in raw_list:
+            if not isinstance(item, str) or ":" not in item:
+                continue
+            openid, nickname = item.split(":", 1)
+            openid = openid.strip()
+            nickname = nickname.strip()
+            if openid and nickname:
+                result[openid] = nickname
+        return result
 
     @staticmethod
     def _apply_group_message_gate(
@@ -628,11 +646,7 @@ class MessageHandler:
         scene_desc = scene or {0: "guild", 1: "group", 2: "c2c"}.get(chat_type, "unknown")
         button_data = d.get("data", {}).get("resolved", {}).get("button_data", "")
 
-        logger.info(
-            "收到 INTERACTION_CREATE: id=%s, scene=%s, button_data=%s",
-            interaction_id, scene_desc,
-            button_data[:80] if button_data else "N/A",
-        )
+        logger.info(f"收到 INTERACTION_CREATE: id={interaction_id}, scene={scene_desc}, button_data={button_data[:80] if button_data else 'N/A'}")
 
         # 发送 ACK 回应（code=0 表示成功）
         if self._token_provider:
@@ -640,15 +654,9 @@ class MessageHandler:
                 token = await self._token_provider()
                 await self._acknowledge_interaction(token, interaction_id)
             except Exception:
-                logger.warning(
-                    "INTERACTION_CREATE ACK 失败 (id=%s)，token_provider 不可用或 API 调用失败",
-                    interaction_id,
-                )
+                logger.warning(f'INTERACTION_CREATE ACK 失败 (id={interaction_id})，token_provider 不可用或 API 调用失败')
         else:
-            logger.debug(
-                "INTERACTION_CREATE (id=%s)：无 token_provider，跳过 ACK",
-                interaction_id,
-            )
+            logger.debug(f'INTERACTION_CREATE (id={interaction_id})：无 token_provider，跳过 ACK')
 
     async def _acknowledge_interaction(self, token: str, interaction_id: str) -> None:
         """发送 INTERACTION_CREATE ACK 到 QQ API。
@@ -671,9 +679,6 @@ class MessageHandler:
             async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
                 response = await client.put(url, headers=headers, json={"code": 0})
         if response.status_code in (200, 204):
-            logger.debug("INTERACTION_CREATE ACK 成功: %s", interaction_id)
+            logger.debug(f"INTERACTION_CREATE ACK 成功: {interaction_id}")
         else:
-            logger.warning(
-                "INTERACTION_CREATE ACK 返回非预期状态码: %s for %s",
-                response.status_code, interaction_id,
-            )
+            logger.warning(f'INTERACTION_CREATE ACK 返回非预期状态码: {response.status_code} for {interaction_id}')
