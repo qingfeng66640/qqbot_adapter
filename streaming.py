@@ -3,8 +3,7 @@
 对照 openclaw-qqbot 的 streaming.ts。
 仅支持 C2C（私聊）场景，通过 stream_messages API 实现打字机效果。
 
-简化版：不包含媒体标签中断/恢复的复杂逻辑，
-专注于基本的流式发送：开始 → 更新 → 终结。
+实现基本的流式发送：开始 → 更新 → 终结，不支持媒体标签中断/恢复。
 """
 from __future__ import annotations
 
@@ -27,9 +26,8 @@ STREAM_CONTENT_TYPE_MARKDOWN = "markdown"
 
 # 节流间隔（毫秒）
 STREAM_THROTTLE_MS = 500
-STREAM_MIN_THROTTLE_MS = 300
 
-# msg_seq 取值范围（QQ API 要求 0~65535）
+# msg_seq 模数：QQ API 要求 msg_seq 在 0~65535 范围内，超出后回绕
 MSG_SEQ_MAX = 65536
 
 
@@ -60,7 +58,6 @@ class StreamingController:
 
         # 状态
         self._stream_msg_id: str | None = None
-        self._msg_seq: int = 0
         self._seq_counter: int = 0
         self._stream_index: int = 0
         self._last_full_text: str = ""
