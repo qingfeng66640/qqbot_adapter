@@ -95,6 +95,46 @@ async def record_known_user(
     await _save(data)
 
 
+async def get_user_nickname(
+    account_id: str,
+    openid: str,
+    manual_map: dict[str, str] | None = None,
+) -> str | None:
+    """按优先级查找用户昵称：手动映射 > 群聊学习 > c2c 记录 > None。
+
+    用于私聊场景：QQ 官方 C2C 事件不返回 username，需跨场景查昵称。
+
+    Args:
+        account_id: 账户 ID
+        openid: 用户 openid（私聊 user_openid 或群聊 member_openid）
+        manual_map: 手动映射字典 {openid: nickname}（来自 config.features.user_alias_map）
+
+    Returns:
+        昵称字符串，找不到返回 None
+    """
+    if not account_id or not openid:
+        return None
+
+    # 1. 手动映射（优先级最高）
+    if manual_map and openid in manual_map:
+        return manual_map[openid]
+
+    # 2. 群聊学习（type="group"）
+    data = await _load()
+    group_key = _make_key(account_id, "group", openid)
+    group_entry = data.get(group_key)
+    if group_entry and group_entry.get("nickname"):
+        return group_entry["nickname"]
+
+    # 3. c2c 记录（之前私聊时存过 nickname）
+    c2c_key = _make_key(account_id, "c2c", openid)
+    c2c_entry = data.get(c2c_key)
+    if c2c_entry and c2c_entry.get("nickname"):
+        return c2c_entry["nickname"]
+
+    return None
+
+
 async def get_known_user(
     account_id: str, user_type: str, openid: str
 ) -> dict[str, Any] | None:

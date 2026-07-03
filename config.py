@@ -185,6 +185,15 @@ class QQBotAdapterConfig(BaseConfig):
             label="启用流式消息",
             tag="general",
         )
+        user_alias_map: list[str | int] = Field(
+            default_factory=list,
+            description="手动用户名映射，格式 openid:昵称（优先级最高）。私聊时按 openid 查找昵称",
+            label="用户名映射",
+            input_type="list",
+            item_type="str",
+            tag="user",
+            hint="每项格式 openid:昵称，如 0D0C972A...:qf；私聊时优先使用此映射",
+        )
 
     @config_section("http", title="HTTP 客户端", tag="network")
     class HttpSection(SectionBase):
