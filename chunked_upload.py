@@ -21,6 +21,7 @@ from typing import Any, Callable, Awaitable
 import httpx
 
 from src.app.plugin_system.api.log_api import get_logger
+from src.kernel.concurrency import get_task_manager
 
 logger = get_logger("qqbot_adapter.chunked_upload")
 
@@ -468,9 +469,9 @@ async def chunked_upload(
         f"type={file_type}, target={target_type}:{target_id}"
     )
 
-    # 2. 计算文件哈希
+    # 2. 计算文件哈希（包装到线程池避免阻塞事件循环）
     logger.info("计算文件哈希...")
-    hashes = _compute_file_hashes(file_path, file_size)
+    hashes = await asyncio.to_thread(_compute_file_hashes, file_path, file_size)
     logger.debug(
         f"文件哈希: md5={hashes['md5'][:16]}..., "
         f"sha1={hashes['sha1'][:16]}..., "
@@ -556,7 +557,6 @@ async def chunked_upload(
     tasks = [upload_part(part) for part in parts]
 
     # 分批并发执行（纳入 task_manager 统一追踪，便于 WatchDog 监控）
-    from src.kernel.concurrency import get_task_manager
     tm = get_task_manager()
     for i in range(0, len(tasks), concurrency):
         batch = tasks[i : i + concurrency]
