@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from src.app.plugin_system.api.log_api import get_logger
+from src.kernel.concurrency import get_task_manager
 
 logger = get_logger("qqbot_adapter.token")
 
@@ -24,6 +25,9 @@ class TokenManager:
     负责获取 token 并在后台定时刷新。
     利用 QQ API 的特性：在 token 过期前 60 秒内申请新 token，
     新旧两个 token 可共存使用。
+
+    并发安全：所有 token 状态变更（fetch_token / ensure_token / _refresh_loop 内的刷新）
+    均在 `_refresh_lock` 保护下进行，确保同一时刻只有一个协程发起 token endpoint 请求。
     """
 
     def __init__(self, app_id: str, app_secret: str) -> None:
@@ -33,7 +37,8 @@ class TokenManager:
         self._expires_at: float = 0  # Unix timestamp
         self._refresh_task: asyncio.Task[Any] | None = None
         self._running = False
-        # 并发刷新锁：防止 _refresh_loop 失败重试期间多个协程同时触发 fetch_token
+        # 并发刷新锁：所有 token 状态变更（读-改-写）均在此锁保护下进行，
+        # 防止 _refresh_loop 与 ensure_token 并发触发 fetch_token
         self._refresh_lock = asyncio.Lock()
 
     @property
@@ -47,6 +52,9 @@ class TokenManager:
 
     async def fetch_token(self) -> str:
         """从 QQ API 获取新的 access_token。
+
+        本方法**不持锁**，调用方（`ensure_token` / `_refresh_loop`）负责持 `_refresh_lock`
+        后再调用，以确保 token 状态读-改-写的原子性。
 
         Returns:
             str: access_token 字符串
@@ -95,28 +103,27 @@ class TokenManager:
     async def _refresh_loop(self) -> None:
         """后台 token 刷新循环。
 
-        计算距离过期的时间，在过期前 60 秒刷新。
-        如果刷新失败，等待 30 秒后重试。
+        所有 token 检查与刷新均在 `_refresh_lock` 保护下进行；等待睡眠在锁外执行，
+        不阻塞 `ensure_token`。
         """
         while self._running:
             try:
-                if not self._access_token:
-                    # 首次获取
-                    await self.fetch_token()
-                    continue
-
-                # 计算距离过期的时间
-                remaining = self._expires_at - time.time()
-                if remaining <= REFRESH_BEFORE_EXPIRY:
-                    # 进入刷新窗口，刷新 token
-                    logger.info(f"Token 即将过期（剩余 {remaining:.0f} 秒），正在刷新...")
-                    await self.fetch_token()
-                else:
-                    # 等待到刷新窗口
+                wait_time: float | None = None
+                async with self._refresh_lock:
+                    if not self._access_token:
+                        # 首次获取
+                        await self.fetch_token()
+                        continue
+                    remaining = self._expires_at - time.time()
+                    if remaining <= REFRESH_BEFORE_EXPIRY:
+                        logger.info(f"Token 即将过期（剩余 {remaining:.0f} 秒），正在刷新...")
+                        await self.fetch_token()
+                        continue
                     wait_time = max(remaining - REFRESH_BEFORE_EXPIRY, 1)
                     logger.debug(f"距离 token 刷新还有 {wait_time:.0f} 秒")
+
+                if wait_time is not None:
                     await asyncio.sleep(wait_time)
-                    continue
 
             except asyncio.CancelledError:
                 break
@@ -135,11 +142,11 @@ class TokenManager:
         """启动 token 管理器（获取首个 token 并启动后台刷新）"""
         self._running = True
 
-        # 先获取首个 token
-        await self.fetch_token()
+        # 先获取首个 token（持锁，与 _refresh_loop 一致）
+        async with self._refresh_lock:
+            await self.fetch_token()
 
         # 启动后台刷新任务（纳入 task_manager 统一管理，便于 WatchDog 监控）
-        from src.kernel.concurrency import get_task_manager
         tm = get_task_manager()
         self._refresh_task = tm.create_task(
             self._refresh_loop(),
@@ -162,7 +169,9 @@ class TokenManager:
     async def ensure_token(self) -> str:
         """确保有一个有效的 token，必要时刷新。
 
-        使用并发刷新锁，防止多个协程并发触发 fetch_token。
+        在 `_refresh_lock` 保护下检查 token 有效性，失效时调用 `fetch_token`（在锁内）。
+        多个协程并发调用时，第一个完成刷新后，后续协程进入锁会发现 token 已更新，
+        直接返回新 token，不会重复发起 HTTP 请求。
 
         Returns:
             str: 有效的 access_token
