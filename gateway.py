@@ -100,7 +100,7 @@ def _compute_fallback_intents(current: int) -> int:
         current: 当前的 intents 位掩码
 
     Returns:
-        降级后的 intents 位掩码；如果无可降级的位，返回 0
+        降级后的 intents 位掩码；如果无可降级的位，返回当前值（不变）
     """
     for bit in INTENT_FALLBACK_ORDER:
         if current & bit:
@@ -414,7 +414,12 @@ class GatewayConnection:
             bot_name = self._bot_user.get("username", "unknown")
             bot_id = self._bot_user.get("id", "unknown")
             self._ready_event.set()
-            logger.info(f"Ready! Bot: {bot_name} (id={bot_id}), session_id={self._session_id}, version={d.get('version', 'unknown')}")
+            session_preview = (
+                self._session_id[:16] + "..."
+                if self._session_id and len(self._session_id) > 16
+                else self._session_id
+            )
+            logger.info(f"Ready! Bot: {bot_name} (id={bot_id}), session_id={session_preview}, version={d.get('version', 'unknown')}")
             return
 
         if t == DISPATCH_RESUMED:
@@ -446,6 +451,7 @@ class GatewayConnection:
             self._ws = None
         if self._listen_task:
             self._listen_task.cancel()
+
     async def _handle_invalid_session(self) -> None:
         """处理 OpCode 9 Invalid Session。
 
@@ -482,9 +488,7 @@ class GatewayConnection:
                     "所有 intents 均不可用，机器人可能未上线或无权限。"
                     " 请检查 QQ 开放平台的应用状态和 intents 订阅配置。"
                 )
-                # 停止重连：仅置 _running=False 与清空 _ws 引用，
-                # 不在此调用 _ws.close()，统一由 stop() 负责关闭，
-                # 避免与 stop() 的 close 重复（_ws 已关闭时再次 close 会抛异常）
+                # 停止重连：清空 _ws 引用，由 stop() 统一关闭
                 self._running = False
                 self._ws = None
 
