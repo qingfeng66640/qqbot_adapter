@@ -12,8 +12,6 @@ import asyncio
 import time
 from typing import Any, Callable, Awaitable
 
-from .config import QQBotAdapterConfig
-
 # 流式消息常量
 STREAM_INPUT_MODE_REPLACE = "replace"
 STREAM_INPUT_STATE_GENERATING = 1
@@ -23,6 +21,9 @@ STREAM_CONTENT_TYPE_MARKDOWN = "markdown"
 # 节流间隔（毫秒）
 STREAM_THROTTLE_MS = 500
 STREAM_MIN_THROTTLE_MS = 300
+
+# msg_seq 取值范围（QQ API 要求 0~65535）
+MSG_SEQ_MAX = 65536
 
 
 class StreamingController:
@@ -51,6 +52,7 @@ class StreamingController:
         # 状态
         self._stream_msg_id: str | None = None
         self._msg_seq: int = 0
+        self._seq_counter: int = 0
         self._stream_index: int = 0
         self._last_full_text: str = ""
         self._sent_length: int = 0
@@ -70,9 +72,12 @@ class StreamingController:
         return self._is_done
 
     def _get_next_seq(self) -> int:
-        """获取下一个消息序号 (0~65535)。"""
-        self._msg_seq = (int(time.time() * 1000) ^ hash(str(time.time()))) % 65536
-        return self._msg_seq
+        """获取下一个消息序号 (0~65535)。
+
+        使用单调递增计数器，避免 hash() 受 PYTHONHASHSEED 影响产生重复值。
+        """
+        self._seq_counter = (self._seq_counter + 1) % MSG_SEQ_MAX
+        return self._seq_counter
 
     async def send_input_notify(self) -> str | None:
         """发送"正在输入"状态通知（仅 C2C 有效）。
@@ -268,24 +273,3 @@ class StreamingController:
 
             finally:
                 self._pending_text = None
-
-
-def should_use_streaming(
-    config: QQBotAdapterConfig,
-    target_type: str,
-) -> bool:
-    """判断是否应该使用流式模式。
-
-    Args:
-        config: 插件配置
-        target_type: "user" (C2C) 或 "group"
-
-    Returns:
-        True 表示应使用流式
-    """
-    # 仅 C2C 支持流式
-    if target_type != "user":
-        return False
-    # 检查配置开关
-    streaming_enabled = getattr(config.features, "streaming", False)
-    return streaming_enabled is True
