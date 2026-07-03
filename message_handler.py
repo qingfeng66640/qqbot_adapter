@@ -14,7 +14,7 @@ from mofox_wire.types import UserRole
 from src.app.plugin_system.api.log_api import get_logger
 
 from .ssrf_guard import is_private_url
-from .known_users import record_known_user_async
+from .known_users import record_known_user
 
 logger = get_logger("qqbot_adapter.message_handler")
 
@@ -78,7 +78,7 @@ class MessageHandler:
             author = d.get("author", {})
             user_openid = author.get("user_openid", "")
             if user_openid:
-                await record_known_user_async(
+                await record_known_user(
                     account_id, "c2c", user_openid, author.get("username", "")
                 )
             return await self._handle_c2c_message(d, platform, features_config)
@@ -88,7 +88,7 @@ class MessageHandler:
             member_openid = author.get("member_openid", "")
             group_openid = d.get("group_openid", "")
             if member_openid:
-                await record_known_user_async(
+                await record_known_user(
                     account_id, "group", member_openid,
                     author.get("username", ""),
                     group_openid,
@@ -481,8 +481,8 @@ class MessageHandler:
             str | None: base64 字符串，失败返回 None
         """
         try:
-            # SSRF 检查
-            if is_private_url(url):
+            # SSRF 检查（DNS 解析已异步化，不会阻塞事件循环）
+            if await is_private_url(url):
                 logger.warning(f"SSRF 检查阻止下载: {url[:100]}")
                 return None
 
@@ -639,10 +639,10 @@ class MessageHandler:
         """发送 INTERACTION_CREATE ACK 到 QQ API。
 
         PUT /interactions/{interaction_id} with code=0.
+
+        QQ API 要求 ACK 必须发往正式域名 ``api.sgroup.qq.com``，与发送消息
+        用的 ``sandbox.api.sgroup.qq.com`` 不同，因此这里硬编码正式域名。
         """
-        # 复用顶部导入的 httpx，避免函数内重复导入
-        # api_base 按 SendHandler 约定，正式环境用 production，sandbox 用 sandbox 域
-        # 此处 ACK 必须发往正式域名（QQ API 要求），与 SendHandler._base_url 解耦
         api_base = "https://api.sgroup.qq.com"
         url = f"{api_base}/interactions/{interaction_id}"
         headers = {
