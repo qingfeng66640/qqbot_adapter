@@ -23,7 +23,7 @@ import websockets
 from websockets.asyncio.client import ClientConnection
 
 from src.app.plugin_system.api.log_api import get_logger
-from src.kernel.concurrency import get_task_manager
+from src.kernel.concurrency import TaskInfo, get_task_manager
 
 logger = get_logger("qqbot_adapter.gateway")
 
@@ -147,8 +147,10 @@ class GatewayConnection:
         # 运行时状态
         self._ws: ClientConnection | None = None
         self._running = False
-        self._heartbeat_task: asyncio.Task[Any] | None = None
-        self._listen_task: asyncio.Task[Any] | None = None
+        # task_manager.create_task 返回 TaskInfo（封装 asyncio.Task），
+        # 此处用 TaskInfo 类型注解；对外仍以 .cancel() / .is_done() 操作
+        self._heartbeat_task: TaskInfo | None = None
+        self._listen_task: TaskInfo | None = None
 
         # 会话状态（用于 Resume）
         self._session_id: str | None = None
@@ -212,14 +214,14 @@ class GatewayConnection:
 
             url = data.get("url", "")
             if url:
-                logger.info("获取网关地址成功: %s", url)
+                logger.info(f"获取网关地址成功: {url}")
                 return url
 
-            logger.warning("/gateway 返回为空，使用硬编码 WSS %s", fallback_wss)
+            logger.warning(f"/gateway 返回为空，使用硬编码 WSS {fallback_wss}")
             return fallback_wss
 
         except Exception as e:
-            logger.warning("/gateway 调用失败 (%s)，使用硬编码 WSS %s", e, fallback_wss)
+            logger.warning(f"/gateway 调用失败 ({e})，使用硬编码 WSS {fallback_wss}")
             return fallback_wss
 
     async def connect(self) -> None:
@@ -255,9 +257,11 @@ class GatewayConnection:
             try:
                 await self.connect()
                 # connect() 内部启动了 _listen_loop，等待它结束
-                if self._listen_task:
+                # task_manager.create_task 返回 TaskInfo，需取 .task 拿到 asyncio.Task
+                listen_task = self._listen_task.task if self._listen_task else None
+                if listen_task is not None:
                     try:
-                        await self._listen_task
+                        await listen_task
                     except asyncio.CancelledError:
                         break
 
@@ -272,14 +276,14 @@ class GatewayConnection:
 
             attempt += 1
             if self._max_reconnect_attempts > 0 and attempt > self._max_reconnect_attempts:
-                logger.error("已达到最大重连次数 %s，停止重连", self._max_reconnect_attempts)
+                logger.error(f"已达到最大重连次数 {self._max_reconnect_attempts}，停止重连")
                 break
 
             # 指数退避 + jitter: min(30s, base * 2^min(attempt-1,5)) + random(0, base/2)
             # base 由 config.connection.reconnect_interval 控制（默认 5s，配置 ge=1.0 保证 >0）
             base = self._reconnect_interval
             wait_time = min(30.0, base * (2 ** min(attempt - 1, 5))) + random.uniform(0, base / 2)
-            logger.info("将在 %.1f 秒后重连（第 %s 次）...", wait_time, attempt)
+            logger.info(f"将在 {wait_time} 秒后重连（第 {attempt} 次）...")
             await asyncio.sleep(wait_time)
 
     async def stop(self) -> None:
@@ -288,21 +292,25 @@ class GatewayConnection:
         self._ready_event.clear()
 
         # 取消心跳
-        if self._heartbeat_task and not self._heartbeat_task.done():
+        if self._heartbeat_task and not self._heartbeat_task.is_done():
             self._heartbeat_task.cancel()
-            try:
-                await self._heartbeat_task
-            except asyncio.CancelledError:
-                pass
+            heartbeat_task = self._heartbeat_task.task
+            if heartbeat_task is not None:
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
             self._heartbeat_task = None
 
         # 取消监听
-        if self._listen_task and not self._listen_task.done():
+        if self._listen_task and not self._listen_task.is_done():
             self._listen_task.cancel()
-            try:
-                await self._listen_task
-            except asyncio.CancelledError:
-                pass
+            listen_task = self._listen_task.task
+            if listen_task is not None:
+                try:
+                    await listen_task
+                except asyncio.CancelledError:
+                    pass
             self._listen_task = None
 
         # 关闭 WS
@@ -329,13 +337,13 @@ class GatewayConnection:
                     payload = json.loads(raw)
                     await self._handle_payload(payload)
                 except json.JSONDecodeError:
-                    logger.warning("收到非 JSON 消息: %s", raw[:200])
+                    logger.warning(f"收到非 JSON 消息: {raw[:200]}")
                 except Exception:
                     logger.error("处理网关消息异常", exc_info=True)
         except asyncio.CancelledError:
             raise
         except websockets.exceptions.ConnectionClosed as e:
-            logger.warning("WebSocket 连接已关闭: code=%s reason=%s", e.code, e.reason)
+            logger.warning(f"WebSocket 连接已关闭: code={e.code} reason={e.reason}")
         except Exception:
             logger.error("WebSocket 监听循环异常", exc_info=True)
 
@@ -361,26 +369,28 @@ class GatewayConnection:
         elif op == OP_INVALID_SESSION:
             await self._handle_invalid_session()
         else:
-            logger.debug("收到未知 op=%s", op)
+            logger.debug(f"收到未知 op={op}")
 
     async def _handle_hello(self, d: dict[str, Any]) -> None:
         """处理 OpCode 10 Hello"""
         heartbeat_interval = d.get("heartbeat_interval", 45000)
         interval_sec = heartbeat_interval / 1000.0
 
-        logger.info("收到 Hello，心跳间隔 %.1f 秒", interval_sec)
+        logger.info(f"收到 Hello，心跳间隔 {interval_sec} 秒")
 
         # 取消旧的心跳任务（避免重连时多个心跳并存）
-        if self._heartbeat_task and not self._heartbeat_task.done():
+        if self._heartbeat_task and not self._heartbeat_task.is_done():
             self._heartbeat_task.cancel()
-            try:
-                await self._heartbeat_task
-            except asyncio.CancelledError:
-                pass
+            old_task = self._heartbeat_task.task
+            if old_task is not None:
+                try:
+                    await old_task
+                except asyncio.CancelledError:
+                    pass
 
         # 判断使用 Identify 还是 Resume
         if self._session_id and self._last_seq is not None:
-            logger.info("尝试 Resume（session_id=%s, seq=%s）", self._session_id, self._last_seq)
+            logger.info(f"尝试 Resume（session_id={self._session_id}, seq={self._last_seq})")
             await self._send_resume()
         else:
             await self._send_identify()
@@ -404,10 +414,7 @@ class GatewayConnection:
             bot_name = self._bot_user.get("username", "unknown")
             bot_id = self._bot_user.get("id", "unknown")
             self._ready_event.set()
-            logger.info(
-                "Ready! Bot: %s (id=%s), session_id=%s, version=%s",
-                bot_name, bot_id, self._session_id, d.get("version", "unknown"),
-            )
+            logger.info(f"Ready! Bot: {bot_name} (id={bot_id}), session_id={self._session_id}, version={d.get('version', 'unknown')}")
             return
 
         if t == DISPATCH_RESUMED:
@@ -424,7 +431,7 @@ class GatewayConnection:
             try:
                 await self._on_dispatch(t, d, s or 0)
             except Exception:
-                logger.error("Dispatch 回调处理异常 (t=%s)", t, exc_info=True)
+                logger.error(f"Dispatch 回调处理异常 (t={t})", exc_info=True)
 
     async def _handle_reconnect(self) -> None:
         """处理 OpCode 7 Reconnect（服务端要求重连）。
@@ -439,7 +446,6 @@ class GatewayConnection:
             self._ws = None
         if self._listen_task:
             self._listen_task.cancel()
-
     async def _handle_invalid_session(self) -> None:
         """处理 OpCode 9 Invalid Session。
 
@@ -456,26 +462,17 @@ class GatewayConnection:
                 if len(self._session_id) > 16
                 else self._session_id
             )
-            logger.warning(
-                "会话无效（曾有 session_id=%s），清除会话状态后重新 Identify",
-                session_preview,
-            )
+            logger.warning(f'会话无效（曾有 session_id={session_preview}），清除会话状态后重新 Identify')
             self._session_id = None
             self._last_seq = None
             self._ready_event.clear()
             await self._send_identify()
         else:
             # 从未成功鉴权 → 尝试 intents 降级
-            logger.error(
-                "鉴权失败！当前 intents=%s (%s)",
-                self._intents, _describe_intents(self._intents),
-            )
+            logger.error(f'鉴权失败！当前 intents={self._intents} ({_describe_intents(self._intents)})')
             fallback = _compute_fallback_intents(self._intents)
             if fallback and fallback != self._intents:
-                logger.warning(
-                    "intents 降级: %s → %s (移除: %s)",
-                    self._intents, fallback, _describe_intents(self._intents ^ fallback),
-                )
+                logger.warning(f'intents 降级: {self._intents} → {fallback} (移除: {_describe_intents(self._intents ^ fallback)})')
                 self._intents = fallback
                 self._intent_history.append(fallback)
                 # 断开当前连接，让重连逻辑用新的 intents 重新连接
@@ -510,8 +507,8 @@ class GatewayConnection:
         }
 
         logger.info(
-            "发送 Identify (intents=%s [%s], shard=%s)",
-            self._intents, _describe_intents(self._intents), list(self._shard),
+            f"发送 Identify (intents={self._intents} [{_describe_intents(self._intents)}], "
+            f"shard={list(self._shard)})"
         )
         await self._ws.send(json.dumps(payload))
 
@@ -528,7 +525,7 @@ class GatewayConnection:
             },
         }
 
-        logger.info("发送 Resume (session_id=%s, seq=%s)", self._session_id, self._last_seq)
+        logger.info(f"发送 Resume (session_id={self._session_id}, seq={self._last_seq})")
         await self._ws.send(json.dumps(payload))
 
     async def _heartbeat_loop(self, interval: float) -> None:
@@ -538,12 +535,12 @@ class GatewayConnection:
         之后按固定间隔发送 OpCode 1 Heartbeat。
         d 字段填最近一次的 s 序列号，首次连接传 null。
         """
-        logger.info("心跳循环启动，间隔 %.1f 秒", interval)
+        logger.info(f"心跳循环启动，间隔 {interval} 秒")
 
         try:
             # 首心跳：随机延迟 0 ~ interval 防惊群
             first_jitter = interval * random.random()
-            logger.debug("首心跳将在 %.1f 秒后发送", first_jitter)
+            logger.debug(f"首心跳将在 {first_jitter} 秒后发送")
             await asyncio.sleep(first_jitter)
 
             while self._running and self._ws is not None:
@@ -558,7 +555,7 @@ class GatewayConnection:
 
                 try:
                     await self._ws.send(json.dumps(payload))
-                    logger.debug("发送心跳 (seq=%s)", seq)
+                    logger.debug(f"发送心跳 (seq={seq})")
                 except websockets.exceptions.ConnectionClosed:
                     logger.warning("心跳发送失败，连接已关闭")
                     break
@@ -577,7 +574,7 @@ class GatewayConnection:
             await asyncio.wait_for(self._ready_event.wait(), timeout=timeout)
             return True
         except asyncio.TimeoutError:
-            logger.error("等待 READY 超时（%.0f 秒）", timeout)
+            logger.error(f"等待 READY 超时（{timeout} 秒）")
             return False
 
 
