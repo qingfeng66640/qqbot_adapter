@@ -170,6 +170,7 @@ async def _put_to_presigned_url(
     data: bytes,
     part_index: int,
     total_parts: int,
+    http_client: httpx.AsyncClient,
 ) -> None:
     """PUT 分片数据到预签名 URL（带重试）。
 
@@ -178,29 +179,28 @@ async def _put_to_presigned_url(
         data: 分片数据
         part_index: 分片索引（从 1 开始）
         total_parts: 总分片数
+        http_client: 共享的 httpx.AsyncClient
     """
     last_error: Exception | None = None
 
     for attempt in range(PART_UPLOAD_MAX_RETRIES + 1):
         try:
-            async with httpx.AsyncClient(
-                timeout=PART_UPLOAD_TIMEOUT, trust_env=False
-            ) as client:
-                response = await client.put(
-                    presigned_url,
-                    content=data,
-                    headers={"Content-Length": str(len(data))},
+            response = await http_client.put(
+                presigned_url,
+                content=data,
+                headers={"Content-Length": str(len(data))},
+                timeout=PART_UPLOAD_TIMEOUT,
+            )
+            if not response.is_success:
+                body = response.text[:500]
+                raise RuntimeError(
+                    f"COS PUT failed: {response.status_code} - {body}"
                 )
-                if not response.is_success:
-                    body = response.text[:500]
-                    raise RuntimeError(
-                        f"COS PUT failed: {response.status_code} - {body}"
-                    )
-                logger.debug(
-                    f"Part {part_index}/{total_parts}: PUT OK "
-                    f"(ETag={response.headers.get('ETag', '-')})"
-                )
-                return
+            logger.debug(
+                f"Part {part_index}/{total_parts}: PUT OK "
+                f"(ETag={response.headers.get('ETag', '-')})"
+            )
+            return
         except Exception as e:
             last_error = e
             if attempt < PART_UPLOAD_MAX_RETRIES:
@@ -219,6 +219,7 @@ async def _api_request(
     token: str,
     method: str,
     path: str,
+    http_client: httpx.AsyncClient,
     body: dict[str, Any] | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
@@ -229,6 +230,7 @@ async def _api_request(
         token: access_token
         method: HTTP 方法
         path: API 路径
+        http_client: 共享的 httpx.AsyncClient
         body: 请求体
         timeout: 超时时间
 
@@ -240,34 +242,33 @@ async def _api_request(
         "Content-Type": "application/json",
     }
 
-    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-        if method == "POST":
-            resp = await client.post(
-                f"{base_url}{path}", headers=headers, json=body
-            )
-        elif method == "GET":
-            resp = await client.get(
-                f"{base_url}{path}", headers=headers
-            )
-        else:
-            resp = await client.request(
-                method, f"{base_url}{path}", headers=headers, json=body
-            )
+    if method == "POST":
+        resp = await http_client.post(
+            f"{base_url}{path}", headers=headers, json=body, timeout=timeout,
+        )
+    elif method == "GET":
+        resp = await http_client.get(
+            f"{base_url}{path}", headers=headers, timeout=timeout,
+        )
+    else:
+        resp = await http_client.request(
+            method, f"{base_url}{path}", headers=headers, json=body, timeout=timeout,
+        )
 
-        if resp.status_code == 401:
-            raise RuntimeError("Token 已过期")
+    if resp.status_code == 401:
+        raise RuntimeError("Token 已过期")
 
-        if not resp.is_success:
-            try:
-                error_body = resp.json()
-            except Exception:
-                error_body = {}
-            biz_code = error_body.get("code") or error_body.get("err_code")
-            raise ApiError(
-                resp.status_code, path, biz_code, error_body.get("message", resp.text)
-            )
+    if not resp.is_success:
+        try:
+            error_body = resp.json()
+        except Exception:
+            error_body = {}
+        biz_code = error_body.get("code") or error_body.get("err_code")
+        raise ApiError(
+            resp.status_code, path, biz_code, error_body.get("message", resp.text)
+        )
 
-        return resp.json() if resp.content else {}
+    return resp.json() if resp.content else {}
 
 
 class ApiError(Exception):
@@ -295,6 +296,7 @@ async def _upload_prepare(
     file_name: str,
     file_size: int,
     hashes: dict[str, str],
+    http_client: httpx.AsyncClient,
 ) -> dict[str, Any]:
     """申请上传 (upload_prepare)。
 
@@ -307,6 +309,7 @@ async def _upload_prepare(
         file_name: 文件名
         file_size: 文件大小
         hashes: dict with md5, sha1, md5_10m
+        http_client: 共享的 httpx.AsyncClient
 
     Returns:
         API 响应（包含 upload_id, block_size, parts）
@@ -325,8 +328,8 @@ async def _upload_prepare(
         "md5_10m": hashes["md5_10m"],
     }
 
-    logger.info(f">>> upload_prepare: {path} (type={file_type}, size={_format_file_size(file_size)})")
-    return await _api_request(base_url, token, "POST", path, body)
+    logger.info(">>> upload_prepare: %s (type=%s, size=%s)", path, file_type, _format_file_size(file_size))
+    return await _api_request(base_url, token, "POST", path, http_client, body)
 
 
 async def _upload_part_finish(
@@ -338,6 +341,7 @@ async def _upload_part_finish(
     part_index: int,
     block_size: int,
     md5: str,
+    http_client: httpx.AsyncClient,
 ) -> None:
     """完成分片上传通知 (upload_part_finish)。
 
@@ -350,6 +354,7 @@ async def _upload_part_finish(
         part_index: 分片索引（从 1 开始）
         block_size: 分片大小
         md5: 分片数据的 MD5
+        http_client: 共享的 httpx.AsyncClient
     """
     if target_type == "group":
         path = f"/v2/groups/{target_id}/upload_part_finish"
@@ -365,7 +370,7 @@ async def _upload_part_finish(
 
     for attempt in range(PART_FINISH_MAX_RETRIES + 1):
         try:
-            await _api_request(base_url, token, "POST", path, body)
+            await _api_request(base_url, token, "POST", path, http_client, body)
             return
         except ApiError as e:
             if attempt < PART_FINISH_MAX_RETRIES:
@@ -385,6 +390,7 @@ async def _complete_upload(
     target_type: str,
     target_id: str,
     upload_id: str,
+    http_client: httpx.AsyncClient,
 ) -> dict[str, Any]:
     """完成文件上传。
 
@@ -394,6 +400,7 @@ async def _complete_upload(
         target_type: "user" 或 "group"
         target_id: user_openid 或 group_openid
         upload_id: 上传任务 ID
+        http_client: 共享的 httpx.AsyncClient
 
     Returns:
         API 响应（包含 file_uuid, file_info, ttl）
@@ -407,7 +414,7 @@ async def _complete_upload(
 
     for attempt in range(COMPLETE_UPLOAD_MAX_RETRIES + 1):
         try:
-            return await _api_request(base_url, token, "POST", path, body)
+            return await _api_request(base_url, token, "POST", path, http_client, body)
         except Exception as e:
             if attempt < COMPLETE_UPLOAD_MAX_RETRIES:
                 delay = COMPLETE_UPLOAD_BASE_DELAY * (2 ** attempt)
@@ -427,6 +434,7 @@ async def chunked_upload(
     target_id: str,
     file_path: str,
     file_type: int,
+    http_client: httpx.AsyncClient,
     on_progress: Callable[[ChunkedUploadProgress], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """大文件分片上传（C2C/Group 通用）。
@@ -438,6 +446,7 @@ async def chunked_upload(
         target_id: user_openid 或 group_openid
         file_path: 本地文件路径
         file_type: 1=图片, 2=视频, 3=语音, 4=文件
+        http_client: 共享的 httpx.AsyncClient（由调用方注入，本函数不负责关闭）
         on_progress: 进度回调
 
     Returns:
@@ -483,7 +492,7 @@ async def chunked_upload(
     try:
         prepare_resp = await _upload_prepare(
             base_url, token, target_type, target_id,
-            file_type, file_name, file_size, hashes,
+            file_type, file_name, file_size, hashes, http_client,
         )
     except ApiError as e:
         if e.biz_code == UPLOAD_PREPARE_FALLBACK_CODE:
@@ -511,9 +520,11 @@ async def chunked_upload(
     completed_parts = 0
     uploaded_bytes = 0
 
-    async def upload_part(part: dict[str, Any]) -> None:
-        nonlocal completed_parts, uploaded_bytes
+    async def upload_part(part: dict[str, Any]) -> tuple[int, int]:
+        """上传单个分片，返回 (本分片计数, 本分片字节数) 供上层聚合。
 
+        使用返回值而非 nonlocal 累加，避免并发批次中的数据竞跑。
+        """
         part_index = part["index"]  # 1-based
         presigned_url = part["presigned_url"]
 
@@ -532,26 +543,18 @@ async def chunked_upload(
         )
 
         # a. PUT 到预签名 URL
-        await _put_to_presigned_url(presigned_url, part_data, part_index, total_parts)
+        await _put_to_presigned_url(presigned_url, part_data, part_index, total_parts, http_client)
 
         # b. 通知开放平台分片上传完成（刷新 token）
         token = await token_provider()
         await _upload_part_finish(
             base_url, token, target_type, target_id,
-            upload_id, part_index, length, part_md5,
+            upload_id, part_index, length, part_md5, http_client,
         )
 
-        completed_parts += 1
-        uploaded_bytes += length
-        logger.info(
-            f"Part {part_index}/{total_parts}: completed "
-            f"({completed_parts}/{total_parts})"
-        )
+        logger.info("Part %s/%s: uploaded", part_index, total_parts)
 
-        if on_progress:
-            await on_progress(ChunkedUploadProgress(
-                completed_parts, total_parts, uploaded_bytes, file_size,
-            ))
+        return 1, length
 
     # 创建任务列表
     tasks = [upload_part(part) for part in parts]
@@ -560,13 +563,22 @@ async def chunked_upload(
     tm = get_task_manager()
     for i in range(0, len(tasks), concurrency):
         batch = tasks[i : i + concurrency]
-        await tm.gather(*batch, group_name="qqbot_chunked_upload")
+        # 批次内串行 await，结果按完成顺序聚合（无 nonlocal 竞跑）
+        results = await tm.gather(*batch, group_name="qqbot_chunked_upload")
+        for count, size in results:
+            completed_parts += count
+            uploaded_bytes += size
+            # 批次结束后统一回调进度，避免并发触发 on_progress 时的竞跑
+            if on_progress:
+                await on_progress(ChunkedUploadProgress(
+                    completed_parts, total_parts, uploaded_bytes, file_size,
+                ))
 
-    logger.info(f"所有 {total_parts} 个分片上传完成，正在完成上传...")
+    logger.info("所有 %s 个分片上传完成，正在完成上传...", total_parts)
 
     # 5. 完成文件上传
     token = await token_provider()
-    result = await _complete_upload(base_url, token, target_type, target_id, upload_id)
+    result = await _complete_upload(base_url, token, target_type, target_id, upload_id, http_client)
 
     logger.info(
         f"上传完成: file_uuid={result.get('file_uuid', '')}, "
