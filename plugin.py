@@ -145,6 +145,10 @@ class QQBotAdapter(BaseAdapter):
             http_client=self._http_client,
             env=config.connection.env,
             bot_name=config.bot.bot_name,
+            retry_max_attempts=config.http.retry_max_attempts,
+            retry_backoff_base=config.http.retry_backoff_base,
+            retry_backoff_max=config.http.retry_backoff_max,
+            retry_jitter=config.http.retry_jitter,
         )
 
         # 创建消息处理器

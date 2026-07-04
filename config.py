@@ -253,6 +253,41 @@ class QQBotAdapterConfig(BaseConfig):
             label="启用 HTTP/2",
             tag="network",
         )
+        retry_max_attempts: int = Field(
+            default=3,
+            description="HTTP 请求失败重试次数（仅对网络错误重试，HTTP 状态码错误不重试）",
+            label="重试次数",
+            ge=0,
+            le=10,
+            tag="network",
+        )
+        retry_backoff_base: float = Field(
+            default=1.0,
+            description="重试退避基准时间（秒），实际等待 = base * 2^attempt（指数退避）",
+            label="退避基准",
+            ge=0.1,
+            le=10.0,
+            step=0.1,
+            tag="network",
+        )
+        retry_backoff_max: float = Field(
+            default=10.0,
+            description="重试最大等待时间（秒），指数退避上限",
+            label="退避上限",
+            ge=1.0,
+            le=60.0,
+            step=1.0,
+            tag="network",
+        )
+        retry_jitter: float = Field(
+            default=0.3,
+            description="重试抖动系数（0~1），在退避时间上加随机抖动避免雪崩",
+            label="抖动系数",
+            ge=0.0,
+            le=1.0,
+            step=0.1,
+            tag="network",
+        )
 
     plugin: PluginSection = Field(default_factory=PluginSection)
     bot: BotSection = Field(default_factory=BotSection)
