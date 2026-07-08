@@ -32,6 +32,12 @@ MESSAGE_REPLY_TTL = 3600  # 1小时（秒）
 # 限流记录最大容量，防止攻击者用大量不同 msg_id 撑爆内存
 REPLY_LIMITER_MAX_RECORDS = 10000
 
+# QQ 消息类型
+MSG_TYPE_TEXT = 0
+MSG_TYPE_MARKDOWN = 2
+MSG_TYPE_MEDIA = 7
+MSG_SEQ_MAX = 65536
+
 # 富媒体上传 file_type 枚举
 FILE_TYPE_IMAGE = 1  # 图片：png, jpg
 FILE_TYPE_VIDEO = 2  # 视频：mp4
@@ -166,6 +172,9 @@ class SendHandler:
         retry_backoff_base: float = 1.0,
         retry_backoff_max: float = 10.0,
         retry_jitter: float = 0.3,
+        markdown_support: bool = False,
+        enable_passive_reply_probability: bool = False,
+        passive_reply_rate: float = 1.0,
     ) -> None:
         self._token_provider = token_provider
         self._http_client = http_client
@@ -178,6 +187,44 @@ class SendHandler:
         self._retry_backoff_base = retry_backoff_base
         self._retry_backoff_max = retry_backoff_max
         self._retry_jitter = retry_jitter
+        self._markdown_support = markdown_support
+        self._enable_passive_reply_probability = enable_passive_reply_probability
+        self._passive_reply_rate = max(0.0, min(1.0, passive_reply_rate))
+        self._msg_seq_counter = 0
+
+    def _get_next_msg_seq(self) -> int:
+        """获取下一个普通消息发送序号 (0~65535)。"""
+        self._msg_seq_counter = (self._msg_seq_counter + 1) % MSG_SEQ_MAX
+        return self._msg_seq_counter
+
+    def _should_use_passive_reply(self, msg_id: str, can_passive_reply: bool) -> bool:
+        """按配置决定是否实际使用 msg_id 被动回复。"""
+        if not can_passive_reply or not msg_id:
+            return False
+
+        if not self._enable_passive_reply_probability:
+            return True
+
+        if random.random() < self._passive_reply_rate:
+            return True
+
+        logger.info(f"消息 {msg_id} 未命中被动回复概率，降级为主动消息")
+        return False
+
+    def _build_text_body(self, content: str) -> dict[str, Any]:
+        """根据 Markdown 开关构建普通文本发送体。"""
+        if self._markdown_support:
+            return {
+                "msg_type": MSG_TYPE_MARKDOWN,
+                "markdown": {"content": content},
+                "msg_seq": self._get_next_msg_seq(),
+            }
+
+        return {
+            "content": content,
+            "msg_type": MSG_TYPE_TEXT,
+            "msg_seq": self._get_next_msg_seq(),
+        }
 
     def _compute_retry_delay(self, attempt: int) -> float:
         """计算第 attempt 次重试的等待时间（attempt 从 0 开始）。
@@ -279,11 +326,13 @@ class SendHandler:
 
         # 消息回复限流检查
         if can_passive_reply and msg_id:
-            allowed, remaining, fallback_reason = self._reply_limiter.check(msg_id)
+            allowed, _remaining, fallback_reason = self._reply_limiter.check(msg_id)
             if not allowed:
                 reason_text = "超时" if fallback_reason == "expired" else "超过次数限制"
                 logger.info(f"消息 {msg_id} 被动回复不可用（{reason_text}），降级为主动消息")
                 can_passive_reply = False
+
+        can_passive_reply = self._should_use_passive_reply(msg_id, can_passive_reply)
 
         token = await self._token_provider.ensure_token()
         headers = {
@@ -359,10 +408,7 @@ class SendHandler:
         else:
             url = f"{self._base_url}/v2/users/{target_id}/messages"
 
-        body: dict[str, Any] = {
-            "content": content,
-            "msg_type": 0,  # 文本消息
-        }
+        body = self._build_text_body(content)
 
         # 被动回复：带上 msg_id
         if can_passive_reply and msg_id:
@@ -470,8 +516,9 @@ class SendHandler:
             send_url = f"{self._base_url}/v2/users/{target_id}/messages"
 
         send_body: dict[str, Any] = {
-            "msg_type": 7,  # 富媒体消息
+            "msg_type": MSG_TYPE_MEDIA,  # 富媒体消息
             "media": {"file_info": file_info},
+            "msg_seq": self._get_next_msg_seq(),
         }
 
         # 群聊 msg_type=7 content 仍为必填，填空字符串
@@ -700,7 +747,7 @@ class SendHandler:
             else:
                 url = f"{self._base_url}/v2/users/{target_id}/messages"
 
-            body = {"content": text, "msg_type": 0}
+            body = self._build_text_body(text)
             resp = await self._post_api(url, headers, body)
             return {
                 "success": True,
@@ -770,15 +817,17 @@ class SendHandler:
             if target_type == "group":
                 send_url = f"{self._base_url}/v2/groups/{target_id}/messages"
                 send_body: dict[str, Any] = {
-                    "msg_type": 7,
+                    "msg_type": MSG_TYPE_MEDIA,
                     "media": {"file_info": file_info},
+                    "msg_seq": self._get_next_msg_seq(),
                     "content": "",
                 }
             else:
                 send_url = f"{self._base_url}/v2/users/{target_id}/messages"
                 send_body = {
-                    "msg_type": 7,
+                    "msg_type": MSG_TYPE_MEDIA,
                     "media": {"file_info": file_info},
+                    "msg_seq": self._get_next_msg_seq(),
                 }
 
             resp = await self._post_api(send_url, headers, send_body)

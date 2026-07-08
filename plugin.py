@@ -149,6 +149,9 @@ class QQBotAdapter(BaseAdapter):
             retry_backoff_base=config.http.retry_backoff_base,
             retry_backoff_max=config.http.retry_backoff_max,
             retry_jitter=config.http.retry_jitter,
+            markdown_support=config.features.markdown_support,
+            enable_passive_reply_probability=config.features.enable_passive_reply_probability,
+            passive_reply_rate=config.features.passive_reply_rate,
         )
 
         # 创建消息处理器

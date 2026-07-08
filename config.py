@@ -185,6 +185,30 @@ class QQBotAdapterConfig(BaseConfig):
             label="启用流式消息",
             tag="general",
         )
+        markdown_support: bool = Field(
+            default=False,
+            description="开启后普通文本回复以 QQ Markdown 消息体发送（需账号具备 QQ Markdown 能力）",
+            label="Markdown 消息",
+            tag="general",
+        )
+        enable_passive_reply_probability: bool = Field(
+            default=False,
+            description="开启后在 5 分钟窗口内按概率决定是否使用 msg_id 被动回复",
+            label="概率被动回复",
+            tag="general",
+        )
+        passive_reply_rate: float = Field(
+            default=1.0,
+            description="使用被动回复的概率（0.0-1.0）",
+            label="被动回复概率",
+            ge=0.0,
+            le=1.0,
+            step=0.05,
+            input_type="slider",
+            tag="performance",
+            depends_on="enable_passive_reply_probability",
+            depends_value=True,
+        )
         user_alias_map: list[str | int] = Field(
             default_factory=list,
             description="手动用户名映射，格式 openid:昵称（优先级最高）。私聊时按 openid 查找昵称",
