@@ -277,6 +277,10 @@ class SendHandler:
         Returns:
             StreamingController | None: 流式控制器，失败返回 None
         """
+        if not self._markdown_support:
+            logger.info("Markdown 消息未启用，跳过流式发送并降级到普通文本")
+            return None
+
         sc = StreamingController(
             token_provider=self._token_provider.ensure_token,
             base_url=self._base_url,

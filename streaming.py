@@ -58,6 +58,7 @@ class StreamingController:
 
         # 状态
         self._stream_msg_id: str | None = None
+        self._stream_msg_seq: int | None = None
         self._seq_counter: int = 0
         self._stream_index: int = 0
         self._last_full_text: str = ""
@@ -86,6 +87,12 @@ class StreamingController:
         """
         self._seq_counter = (self._seq_counter + 1) % MSG_SEQ_MAX
         return self._seq_counter
+
+    def _get_stream_msg_seq(self) -> int:
+        """获取当前流式会话共享的消息序号。"""
+        if self._stream_msg_seq is None:
+            self._stream_msg_seq = self._get_next_seq()
+        return self._stream_msg_seq
 
     async def send_input_notify(self) -> str | None:
         """发送"正在输入"状态通知（仅 C2C 有效）。
@@ -142,7 +149,7 @@ class StreamingController:
                 "content_raw": clean_text,
                 "event_id": self._event_id,
                 "msg_id": self._msg_id,
-                "msg_seq": self._get_next_seq(),
+                "msg_seq": self._get_stream_msg_seq(),
                 "index": 0,
             }
             headers = {
@@ -256,7 +263,7 @@ class StreamingController:
                     "content_raw": content,
                     "event_id": self._event_id,
                     "msg_id": self._msg_id,
-                    "msg_seq": self._get_next_seq(),
+                    "msg_seq": self._get_stream_msg_seq(),
                     "index": self._stream_index,
                     "stream_msg_id": self._stream_msg_id,
                 }

@@ -152,8 +152,8 @@ ban_user_id = ["违规用户openid"]
 | `debug_log_raw_payload`   | bool   | `false`       | 调试：打印原始 payload                      |
 | `require_mention`         | bool   | `true`        | 群聊是否需要 @机器人才响应                  |
 | `ignore_other_mentions`   | bool   | `false`       | @了其他用户（非bot）时是否丢弃              |
-| `streaming`               | bool   | `false`       | 启用流式消息（仅 C2C，需手动触发）          |
-| `markdown_support`        | bool   | `false`       | 普通文本是否以 QQ Markdown(type=2) 发送     |
+| `streaming`               | bool   | `false`       | 启用流式消息（仅 C2C，需手动触发；流式只能使用 Markdown 格式） |
+| `markdown_support`        | bool   | `false`       | 普通文本是否以 QQ Markdown(type=2) 发送；关闭时流式会降级普通发送 |
 | `enable_passive_reply_probability` | bool | `false` | 是否按概率决定使用 `msg_id` 被动回复        |
 | `passive_reply_rate`      | float  | `1.0`         | 被动回复概率（0.0-1.0）                    |
 | `user_alias_map`          | list   | `[]`          | 手动用户名映射，格式 `openid:昵称`          |
@@ -210,7 +210,11 @@ private_list_type = "blacklist"
 
 ### 被动回复机制
 
-收到消息 5 分钟内回复时，默认自动使用被动回复（带上 `msg_id`），绕过主动消息限频。超时后降级为主动消息发送。开启 `enable_passive_reply_probability` 后，会按 `passive_reply_rate` 决定是否使用被动回复，未命中概率时降级为主动消息。所有普通文本、Markdown 和富媒体发送都会附带 `msg_seq`。
+收到消息 5 分钟内回复时，默认自动使用被动回复（带上 `msg_id`），绕过主动消息限频。超时后降级为主动消息发送。开启 `enable_passive_reply_probability` 后，会按 `passive_reply_rate` 决定是否使用被动回复，未命中概率时降级为主动消息。普通文本、Markdown 和富媒体发送都会附带 `msg_seq`。
+
+### Markdown 与流式发送
+
+普通非流式文本按 `markdown_support` 切换：关闭时使用 `msg_type=0 + content`，开启时使用 `msg_type=2 + markdown.content`。QQ 流式接口 `/stream_messages` 不使用 `msg_type=2`，而是固定使用 `content_type="markdown"`；因此启用流式时必须同时开启 `markdown_support`，否则适配器会跳过流式并降级为普通文本发送。输入状态保持 `msg_type=6`，富媒体保持 `msg_type=7`。
 
 ## 协议支持
 

@@ -180,7 +180,7 @@ class QQBotAdapterConfig(BaseConfig):
         )
         streaming: bool = Field(
             default=False,
-            description="是否启用流式消息能力（仅 C2C 私聊有效）。"
+            description="是否启用流式消息能力（仅 C2C 私聊有效，流式接口只能使用 Markdown 格式，需同时开启 Markdown 消息）。"
             "注意：AI 自动流式回复未集成，需通过 QQBotService.start_streaming 显式触发",
             label="启用流式消息",
             tag="general",
