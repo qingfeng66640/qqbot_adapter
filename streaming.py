@@ -117,7 +117,10 @@ class StreamingController:
             resp.raise_for_status()
             data = resp.json() if resp.content else {}
             ref_idx = (data.get("ext_info") or {}).get("ref_idx")
-            logger.debug(f"流式 input_notify 已发送: user={self._user_openid} ref_idx={ref_idx}")
+            logger.debug(
+                f"流式 input_notify 已发送: user={self._user_openid} "
+                f"msg_type=6 msg_seq={body.get('msg_seq', '')} ref_idx={ref_idx}"
+            )
             return ref_idx
         except Exception:
             logger.debug(f"流式 input_notify 发送失败: user={self._user_openid}", exc_info=True)
@@ -166,7 +169,11 @@ class StreamingController:
             self._stream_index = 1
             self.sent_chunks = 1
             self._last_flush_time = time.time()
-            logger.info(f'流式会话已启动: user={self._user_openid} stream_msg_id={self._stream_msg_id} (首片长度={len(clean_text)})')
+            logger.info(
+                f'流式会话已启动: user={self._user_openid} stream_msg_id={self._stream_msg_id} '
+                f"content_type={STREAM_CONTENT_TYPE_MARKDOWN} msg_seq={body.get('msg_seq', '')} "
+                f'index=0 length={len(clean_text)}'
+            )
             return True
 
         except Exception:
@@ -282,9 +289,17 @@ class StreamingController:
 
                 if final:
                     self._is_done = True
-                    logger.info(f'流式会话已终结: user={self._user_openid} chunks={self.sent_chunks} (DONE 已发送)')
+                    logger.info(
+                        f'流式会话已终结: user={self._user_openid} chunks={self.sent_chunks} '
+                        f"content_type={STREAM_CONTENT_TYPE_MARKDOWN} msg_seq={body.get('msg_seq', '')} "
+                        f"index={body.get('index', '')} length={len(content)} (DONE 已发送)"
+                    )
                 else:
-                    logger.debug(f'流式 flush 成功: user={self._user_openid} index={self._stream_index - 1} sent_chunks={self.sent_chunks}')
+                    logger.debug(
+                        f'流式 flush 成功: user={self._user_openid} '
+                        f"content_type={STREAM_CONTENT_TYPE_MARKDOWN} msg_seq={body.get('msg_seq', '')} "
+                        f"index={body.get('index', '')} length={len(content)} sent_chunks={self.sent_chunks}"
+                    )
 
             except Exception:
                 if final:

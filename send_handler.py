@@ -206,9 +206,10 @@ class SendHandler:
             return True
 
         if random.random() < self._passive_reply_rate:
+            logger.info(f"消息 {msg_id} 命中被动回复概率 rate={self._passive_reply_rate:.2f}")
             return True
 
-        logger.info(f"消息 {msg_id} 未命中被动回复概率，降级为主动消息")
+        logger.info(f"消息 {msg_id} 未命中被动回复概率 rate={self._passive_reply_rate:.2f}，降级为主动消息")
         return False
 
     def _build_text_body(self, content: str) -> dict[str, Any]:
@@ -278,7 +279,10 @@ class SendHandler:
             StreamingController | None: 流式控制器，失败返回 None
         """
         if not self._markdown_support:
-            logger.info("Markdown 消息未启用，跳过流式发送并降级到普通文本")
+            logger.info(
+                f"Markdown 消息未启用，跳过 C2C 流式发送并降级到普通文本 "
+                f"user={user_openid} msg_id={msg_id} length={len(text)}"
+            )
             return None
 
         sc = StreamingController(
@@ -413,15 +417,23 @@ class SendHandler:
             url = f"{self._base_url}/v2/users/{target_id}/messages"
 
         body = self._build_text_body(content)
+        msg_type = body.get("msg_type", MSG_TYPE_TEXT)
+        msg_seq = body.get("msg_seq", "")
+        mode = "Markdown" if msg_type == MSG_TYPE_MARKDOWN else "文本"
+        target_label = "群聊" if target_type == "group" else "单聊"
 
         # 被动回复：带上 msg_id
         if can_passive_reply and msg_id:
             body["msg_id"] = msg_id
-            target_label = "群聊" if target_type == "group" else "单聊"
-            logger.info(f"使用被动回复发送{target_label}消息到 {target_id}")
+            logger.info(
+                f"使用被动回复发送{target_label}{mode}消息到 {target_id} "
+                f"msg_type={msg_type} msg_seq={msg_seq} length={len(content)}"
+            )
         else:
-            target_label = "群聊" if target_type == "group" else "单聊"
-            logger.info(f"使用主动消息发送{target_label}消息到 {target_id}")
+            logger.info(
+                f"使用主动消息发送{target_label}{mode}消息到 {target_id} "
+                f"msg_type={msg_type} msg_seq={msg_seq} length={len(content)}"
+            )
 
         await self._post_api(url, headers, body)
 
@@ -477,6 +489,12 @@ class SendHandler:
 
         # 判断是 URL 还是 base64
         is_base64 = not str(media_url).startswith("http")
+        target_label = "群聊" if target_type == "group" else "单聊"
+        media_source = "base64" if is_base64 else "url"
+        logger.info(
+            f"准备上传{target_label}富媒体 file_type={file_type} source={media_source} "
+            f"passive={can_passive_reply and bool(msg_id)}"
+        )
 
         # 外部 URL 需要 SSRF 检查（DNS 解析已异步化）
         if not is_base64 and isinstance(media_url, str) and await is_private_url(media_url):
@@ -531,6 +549,12 @@ class SendHandler:
 
         if can_passive_reply and msg_id:
             send_body["msg_id"] = msg_id
+
+        logger.info(
+            f"发送{target_label}富媒体消息到 {target_id} msg_type={MSG_TYPE_MEDIA} "
+            f"msg_seq={send_body.get('msg_seq', '')} file_type={file_type} "
+            f"passive={can_passive_reply and bool(msg_id)}"
+        )
 
         await self._post_api(send_url, headers, send_body)
 
@@ -752,6 +776,12 @@ class SendHandler:
                 url = f"{self._base_url}/v2/users/{target_id}/messages"
 
             body = self._build_text_body(text)
+            msg_type = body.get("msg_type", MSG_TYPE_TEXT)
+            mode = "Markdown" if msg_type == MSG_TYPE_MARKDOWN else "文本"
+            logger.info(
+                f"主动发送{target_type}{mode}消息到 {target_id} "
+                f"msg_type={msg_type} msg_seq={body.get('msg_seq', '')} length={len(text)}"
+            )
             resp = await self._post_api(url, headers, body)
             return {
                 "success": True,
@@ -801,6 +831,10 @@ class SendHandler:
                 upload_url = f"{self._base_url}/v2/users/{target_id}/files"
 
             is_base64 = not is_url
+            logger.info(
+                f"准备主动上传图片 target_type={target_type} target_id={target_id} "
+                f"source={'url' if is_url else 'base64'}"
+            )
             upload_body: dict[str, Any] = {
                 "file_type": FILE_TYPE_IMAGE,
                 "srv_send_msg": False,
@@ -834,6 +868,10 @@ class SendHandler:
                     "msg_seq": self._get_next_msg_seq(),
                 }
 
+            logger.info(
+                f"主动发送图片消息 target_type={target_type} target_id={target_id} "
+                f"msg_type={MSG_TYPE_MEDIA} msg_seq={send_body.get('msg_seq', '')}"
+            )
             resp = await self._post_api(send_url, headers, send_body)
             return {"success": True, "message_id": resp.get("id", "")}
         except Exception as e:
