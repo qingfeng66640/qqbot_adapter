@@ -74,6 +74,9 @@ shard_count = 1
 [features]
 enable_group_message = true
 enable_c2c_message = true
+markdown_support = false                # 开启后普通文本以 QQ Markdown(type=2) 发送
+enable_passive_reply_probability = false # 开启后按概率决定是否使用 msg_id 被动回复
+passive_reply_rate = 1.0                 # 被动回复概率（0.0-1.0）
 
 [http]
 http2 = true              # 启用 HTTP/2（需 h2 包，框架自动安装）
@@ -150,6 +153,9 @@ ban_user_id = ["违规用户openid"]
 | `require_mention`         | bool   | `true`        | 群聊是否需要 @机器人才响应                  |
 | `ignore_other_mentions`   | bool   | `false`       | @了其他用户（非bot）时是否丢弃              |
 | `streaming`               | bool   | `false`       | 启用流式消息（仅 C2C，需手动触发）          |
+| `markdown_support`        | bool   | `false`       | 普通文本是否以 QQ Markdown(type=2) 发送     |
+| `enable_passive_reply_probability` | bool | `false` | 是否按概率决定使用 `msg_id` 被动回复        |
+| `passive_reply_rate`      | float  | `1.0`         | 被动回复概率（0.0-1.0）                    |
 | `user_alias_map`          | list   | `[]`          | 手动用户名映射，格式 `openid:昵称`          |
 
 #### 用户名映射
@@ -204,7 +210,7 @@ private_list_type = "blacklist"
 
 ### 被动回复机制
 
-收到消息 5 分钟内回复时，自动使用被动回复（带上 `msg_id`），绕过主动消息限频。超时后降级为主动消息发送。
+收到消息 5 分钟内回复时，默认自动使用被动回复（带上 `msg_id`），绕过主动消息限频。超时后降级为主动消息发送。开启 `enable_passive_reply_probability` 后，会按 `passive_reply_rate` 决定是否使用被动回复，未命中概率时降级为主动消息。所有普通文本、Markdown 和富媒体发送都会附带 `msg_seq`。
 
 ## 协议支持
 
@@ -228,7 +234,9 @@ private_list_type = "blacklist"
 - **Token 自动刷新**: 过期前 60 秒自动获取新 token，利用新旧 token 共存窗口无间断运行
 - **共享 HTTP 客户端**: 所有组件复用同一 `httpx.AsyncClient`，启用 keep-alive + HTTP/2
 - **/gateway fallback**: 优先调用 /gateway 接口获取 WSS 地址，失败时降级到硬编码地址
-- **被动回复优先**: 5 分钟窗口内使用被动回复，绕过主动消息限频
+- **被动回复优先**: 5 分钟窗口内使用被动回复，绕过主动消息限频；可配置概率模式
+- **Markdown 消息开关**: 可将普通文本改为 QQ Markdown(type=2) 消息体发送
+- **msg_seq**: 普通文本、Markdown 与富媒体发送均附带发送序号
 - **黑白名单过滤**: 支持群聊/私聊黑白名单和全局封禁列表
 - **私聊用户名映射**: 手动配置 + 群聊学习 + 前 8 位兜底
 - **SSRF 防护**: 下载附件前校验 URL，阻止访问内网 IP
@@ -252,5 +260,5 @@ private_list_type = "blacklist"
 ---
 
 **作者**: qf  
-**版本**: 1.3.0  
+**版本**: 1.4.0  
 **许可证**: GPL-3.0
