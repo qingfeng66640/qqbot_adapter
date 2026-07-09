@@ -48,6 +48,8 @@ class StreamingController:
         event_id: str,
         msg_id: str,
         http_client: httpx.AsyncClient,
+        seq_provider: Callable[[], int] | None = None,
+        debug_log_outbound_payload: bool = False,
     ) -> None:
         self._token = token_provider
         self._base_url = base_url
@@ -55,6 +57,8 @@ class StreamingController:
         self._event_id = event_id
         self._msg_id = msg_id
         self._http_client = http_client
+        self._seq_provider = seq_provider
+        self._debug_log_outbound_payload = debug_log_outbound_payload
 
         # 状态
         self._stream_msg_id: str | None = None
@@ -85,6 +89,8 @@ class StreamingController:
 
         使用单调递增计数器，避免 hash() 受 PYTHONHASHSEED 影响产生重复值。
         """
+        if self._seq_provider is not None:
+            return self._seq_provider()
         self._seq_counter = (self._seq_counter + 1) % MSG_SEQ_MAX
         return self._seq_counter
 
@@ -113,6 +119,8 @@ class StreamingController:
                 "Authorization": f"QQBot {token}",
                 "Content-Type": "application/json",
             }
+            if self._debug_log_outbound_payload:
+                logger.debug(f"流式 input_notify 请求体: url={url} body={body}")
             resp = await self._http_client.post(url, headers=headers, json=body, timeout=10.0)
             resp.raise_for_status()
             data = resp.json() if resp.content else {}
@@ -159,6 +167,8 @@ class StreamingController:
                 "Authorization": f"QQBot {token}",
                 "Content-Type": "application/json",
             }
+            if self._debug_log_outbound_payload:
+                logger.debug(f"流式 start 请求体: url={url} body={body}")
             resp = await self._http_client.post(url, headers=headers, json=body, timeout=30.0)
             resp.raise_for_status()
             data = resp.json() if resp.content else {}
@@ -176,8 +186,14 @@ class StreamingController:
             )
             return True
 
-        except Exception:
-            logger.warning(f'流式会话启动失败: user={self._user_openid}', exc_info=True)
+        except Exception as e:
+            error_detail = ""
+            if isinstance(e, httpx.HTTPStatusError):
+                try:
+                    error_detail = f" status={e.response.status_code} body={e.response.text[:300]}"
+                except Exception:
+                    error_detail = f" status={e.response.status_code}"
+            logger.warning(f'流式会话启动失败: user={self._user_openid}{error_detail}', exc_info=True)
             return False
 
     async def update(self, text: str) -> None:
@@ -250,15 +266,11 @@ class StreamingController:
                     self._is_done = True
                 return
 
-            # 只发送增量部分
-            content = text[self._sent_length:]
+            # replace 模式要求后续 content_raw 保持已下发内容为前缀，只能发送当前完整文本
+            content = text
             if not content and not final:
                 self._pending_text = None
                 return
-
-            # 终结时即使没有增量也要发 DONE
-            if final and not content:
-                content = text
 
             try:
                 token = await self._token()
@@ -278,6 +290,8 @@ class StreamingController:
                     "Authorization": f"QQBot {token}",
                     "Content-Type": "application/json",
                 }
+                if self._debug_log_outbound_payload:
+                    logger.debug(f"流式 {'end' if final else 'flush'} 请求体: url={url} body={body}")
                 resp = await self._http_client.post(url, headers=headers, json=body, timeout=30.0)
                 resp.raise_for_status()
 
@@ -301,12 +315,25 @@ class StreamingController:
                         f"index={body.get('index', '')} length={len(content)} sent_chunks={self.sent_chunks}"
                     )
 
-            except Exception:
+            except Exception as e:
+                error_detail = ""
+                if isinstance(e, httpx.HTTPStatusError):
+                    try:
+                        error_detail = f" status={e.response.status_code} body={e.response.text[:300]}"
+                    except Exception:
+                        error_detail = f" status={e.response.status_code}"
                 if final:
                     self._is_done = True  # 失败也标记结束
-                    logger.warning(f'流式终结分片发送失败: user={self._user_openid} chunks={self.sent_chunks}', exc_info=True)
+                    logger.warning(
+                        f'流式终结分片发送失败: user={self._user_openid} chunks={self.sent_chunks} '
+                        f'index={self._stream_index}{error_detail}',
+                        exc_info=True,
+                    )
                 else:
-                    logger.warning(f'流式 flush 失败: user={self._user_openid} index={self._stream_index}', exc_info=True)
+                    logger.warning(
+                        f'流式 flush 失败: user={self._user_openid} index={self._stream_index}{error_detail}',
+                        exc_info=True,
+                    )
 
             finally:
                 self._pending_text = None

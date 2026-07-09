@@ -175,6 +175,7 @@ class SendHandler:
         markdown_support: bool = False,
         enable_passive_reply_probability: bool = False,
         passive_reply_rate: float = 1.0,
+        debug_log_outbound_payload: bool = False,
     ) -> None:
         self._token_provider = token_provider
         self._http_client = http_client
@@ -190,6 +191,7 @@ class SendHandler:
         self._markdown_support = markdown_support
         self._enable_passive_reply_probability = enable_passive_reply_probability
         self._passive_reply_rate = max(0.0, min(1.0, passive_reply_rate))
+        self._debug_log_outbound_payload = debug_log_outbound_payload
         self._msg_seq_counter = 0
 
     def _get_next_msg_seq(self) -> int:
@@ -292,6 +294,8 @@ class SendHandler:
             event_id=event_id,
             msg_id=msg_id,
             http_client=self._http_client,
+            seq_provider=self._get_next_msg_seq,
+            debug_log_outbound_payload=self._debug_log_outbound_payload,
         )
 
         # 发送"正在输入"通知
@@ -591,6 +595,8 @@ class SendHandler:
 
         for attempt in range(total_attempts):
             try:
+                if self._debug_log_outbound_payload:
+                    logger.debug(f"QQ API POST 请求体: url={url} body={body}")
                 response = await self._http_client.post(url, headers=headers, json=body)
 
                 if response.status_code == 401:
@@ -601,6 +607,8 @@ class SendHandler:
                         **headers,
                         "Authorization": f"QQBot {self._token_provider.access_token}",
                     }
+                    if self._debug_log_outbound_payload:
+                        logger.debug(f"QQ API POST 401 重试请求体: url={url} body={body}")
                     response = await self._http_client.post(url, headers=retry_headers, json=body)
 
                 response.raise_for_status()
