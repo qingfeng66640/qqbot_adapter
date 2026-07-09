@@ -191,6 +191,17 @@ class QQBotAdapterConfig(BaseConfig):
             label="启用流式消息",
             tag="general",
         )
+        streaming_update_interval_ms: int = Field(
+            default=500,
+            description="流式更新间隔（毫秒）。控制每次向 QQ 刷新一段文本的最小间隔，不是每个字的间隔",
+            label="流式更新间隔",
+            ge=300,
+            le=3000,
+            step=100,
+            tag="general",
+            depends_on="streaming",
+            depends_value=True,
+        )
         markdown_support: bool = Field(
             default=False,
             description="开启后普通文本回复以 QQ Markdown 消息体发送（需账号具备 QQ Markdown 能力）",

@@ -50,6 +50,7 @@ class StreamingController:
         http_client: httpx.AsyncClient,
         seq_provider: Callable[[], int] | None = None,
         debug_log_outbound_payload: bool = False,
+        throttle_ms: int = STREAM_THROTTLE_MS,
     ) -> None:
         self._token = token_provider
         self._base_url = base_url
@@ -68,7 +69,7 @@ class StreamingController:
         self._last_full_text: str = ""
         self._sent_length: int = 0
         self._is_done: bool = False
-        self._throttle_ms: int = STREAM_THROTTLE_MS
+        self._throttle_ms: int = max(300, min(3000, throttle_ms))
         self._last_flush_time: float = 0
 
         # 并发控制
@@ -182,7 +183,7 @@ class StreamingController:
             logger.info(
                 f'流式会话已启动: user={self._user_openid} stream_msg_id={self._stream_msg_id} '
                 f"content_type={STREAM_CONTENT_TYPE_MARKDOWN} msg_seq={body.get('msg_seq', '')} "
-                f'index=0 length={len(clean_text)}'
+                f'index=0 length={len(clean_text)} update_interval_ms={self._throttle_ms}'
             )
             return True
 

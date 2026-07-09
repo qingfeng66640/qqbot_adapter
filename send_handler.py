@@ -176,6 +176,7 @@ class SendHandler:
         enable_passive_reply_probability: bool = False,
         passive_reply_rate: float = 1.0,
         debug_log_outbound_payload: bool = False,
+        streaming_update_interval_ms: int = 500,
     ) -> None:
         self._token_provider = token_provider
         self._http_client = http_client
@@ -192,6 +193,7 @@ class SendHandler:
         self._enable_passive_reply_probability = enable_passive_reply_probability
         self._passive_reply_rate = max(0.0, min(1.0, passive_reply_rate))
         self._debug_log_outbound_payload = debug_log_outbound_payload
+        self._streaming_update_interval_ms = max(300, min(3000, streaming_update_interval_ms))
         self._msg_seq_counter = 0
 
     def _get_next_msg_seq(self) -> int:
@@ -296,6 +298,7 @@ class SendHandler:
             http_client=self._http_client,
             seq_provider=self._get_next_msg_seq,
             debug_log_outbound_payload=self._debug_log_outbound_payload,
+            throttle_ms=self._streaming_update_interval_ms,
         )
 
         # 发送"正在输入"通知
