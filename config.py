@@ -166,6 +166,12 @@ class QQBotAdapterConfig(BaseConfig):
             label="调试：打印原始 payload",
             tag="debug",
         )
+        debug_log_outbound_payload: bool = Field(
+            default=False,
+            description="开启后将发往 QQ API 的完整请求体打印到日志（仅用于调试排查，可能包含完整回复内容）",
+            label="调试：打印出站请求体",
+            tag="debug",
+        )
         require_mention: bool = Field(
             default=True,
             description="群聊中是否需要 @机器人才响应（默认 true）。设为 false 时所有群消息都会触发 AI 回复",
