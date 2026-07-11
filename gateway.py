@@ -264,6 +264,10 @@ class GatewayConnection:
                         await listen_task
                     except asyncio.CancelledError:
                         break
+                    finally:
+                        if self._running:
+                            self._ready_event.clear()
+                            self._ws = None
 
             except asyncio.CancelledError:
                 break
@@ -347,20 +351,29 @@ class GatewayConnection:
         except Exception:
             logger.error("WebSocket 监听循环异常", exc_info=True)
 
-    async def _handle_payload(self, payload: dict[str, Any]) -> None:
-        """按 OpCode 分发处理消息"""
+    async def _handle_payload(self, payload: Any) -> None:
+        """按 OpCode 分发处理网关消息。"""
+        if not isinstance(payload, dict):
+            logger.warning(f"收到非对象网关 payload: type={type(payload).__name__}")
+            return
+
         op = payload.get("op")
         d = payload.get("d")
         s = payload.get("s")
         t = payload.get("t")
 
-        if s is not None:
+        if isinstance(s, int) and not isinstance(s, bool):
             self._last_seq = s
+        elif s is not None:
+            logger.warning(f"忽略无效网关序列号: type={type(s).__name__} value={s!r}")
 
         if op == OP_HELLO:
+            if not isinstance(d, dict):
+                logger.warning(f"收到无效 Hello 数据: type={type(d).__name__}")
+                return
             await self._handle_hello(d)
         elif op == OP_DISPATCH:
-            await self._handle_dispatch(d, s, t)
+            await self._handle_dispatch(d, s if isinstance(s, int) and not isinstance(s, bool) else None, t)
         elif op == OP_HEARTBEAT_ACK:
             logger.debug("收到心跳 ACK")
         elif op == OP_RECONNECT:
@@ -402,33 +415,64 @@ class GatewayConnection:
             name="qqbot_gateway_heartbeat",
         )
 
-    async def _handle_dispatch(self, d: dict[str, Any], s: int | None, t: str | None) -> None:
-        """处理 OpCode 0 Dispatch 事件"""
-        if t is None:
-            logger.warning("收到 Dispatch 但没有事件类型 t")
+    async def _handle_dispatch(self, d: Any, s: int | None, t: Any) -> None:
+        """处理 OpCode 0 Dispatch 事件。"""
+        if not isinstance(t, str) or not t:
+            logger.warning(f"收到 Dispatch 但事件类型无效: type={type(t).__name__} value={t!r}")
             return
 
         if t == DISPATCH_READY:
-            self._session_id = d.get("session_id", "")
-            self._bot_user = d.get("user", {})
+            if not isinstance(d, dict):
+                logger.warning(f"收到无效 READY 数据: type={type(d).__name__}")
+                return
+
+            session_id = d.get("session_id")
+            bot_user = d.get("user")
+            if not isinstance(session_id, str) or not session_id:
+                logger.warning("READY 数据缺少有效 session_id")
+                return
+            if not isinstance(bot_user, dict):
+                logger.warning(f"READY 数据的 user 类型无效: type={type(bot_user).__name__}")
+                bot_user = {}
+
+            self._session_id = session_id
+            self._bot_user = bot_user
             bot_name = self._bot_user.get("username", "unknown")
             bot_id = self._bot_user.get("id", "unknown")
             self._ready_event.set()
             session_preview = (
                 self._session_id[:16] + "..."
-                if self._session_id and len(self._session_id) > 16
+                if len(self._session_id) > 16
                 else self._session_id
             )
-            logger.info(f"Ready! Bot: {bot_name} (id={bot_id}), session_id={session_preview}, version={d.get('version', 'unknown')}")
+            logger.info(
+                f"Ready! Bot: {bot_name} (id={bot_id}), session_id={session_preview}, "
+                f"version={d.get('version', 'unknown')}"
+            )
             return
 
         if t == DISPATCH_RESUMED:
             self._ready_event.set()
-            # Resume 事件可能也携带 user 信息（新版本 API），有则更新
-            resumed_user = d.get("user")
-            if resumed_user:
-                self._bot_user = resumed_user
+            if isinstance(d, dict):
+                resumed_user = d.get("user")
+                if isinstance(resumed_user, dict):
+                    self._bot_user = resumed_user
+                elif resumed_user is not None:
+                    logger.warning(
+                        f"RESUMED 数据的 user 类型无效: type={type(resumed_user).__name__}"
+                    )
+            elif d not in (None, ""):
+                logger.debug(
+                    f"RESUMED 携带非对象数据，按恢复成功处理: "
+                    f"type={type(d).__name__} value={d!r}"
+                )
             logger.info("Resumed 成功！")
+            return
+
+        if not isinstance(d, dict):
+            logger.warning(
+                f"忽略非对象 Dispatch 数据: t={t} type={type(d).__name__} value={d!r}"
+            )
             return
 
         # 调用业务回调
