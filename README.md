@@ -252,9 +252,10 @@ private_list_type = "blacklist"
 1. **沙箱环境**: 开发测试时建议使用 `env = "sandbox"`，无需配置 IP 白名单
 2. **正式环境**: 上线前需在 QQ 开放平台配置服务器 IP 白名单，并将 `env` 改为 `"production"`
 3. **Intents 权限**: 需要在 QQ 开放平台中订阅对应的事件权限，否则 WebSocket 鉴权会失败
-4. **platform 标识**: 使用 `"qqbot"` 而非 `"qq"`，避免与 OneBotAdapter 冲突导致消息路由错误
-5. **用户 ID**: QQ 官方不返回真实 QQ 号，使用 `user_openid`/`member_openid`（每个 Bot 看到的 ID 不同）
-6. **主动消息**: QQ 官方关闭了无限制主动回复，降级为 5 分钟窗口被动回复
+4. **platform 标识**: 本适配器使用 `"qq"` 作为平台标识；变更后会生成新的会话 `stream_id`，不会自动迁移既有 `"qqbot"` 会话历史
+5. **多 QQ 账号接入**: 如果需要与其他 QQ 账号共同接入 MoFox，请结合适配器亲和插件 `stream_adapter_affinity` 一起使用
+6. **用户 ID**: QQ 官方不返回真实 QQ 号，使用 `user_openid`/`member_openid`（每个 Bot 看到的 ID 不同）
+7. **主动消息**: QQ 官方关闭了无限制主动回复，降级为 5 分钟窗口被动回复
 
 ## 依赖
 

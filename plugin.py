@@ -59,7 +59,7 @@ class QQBotAdapter(BaseAdapter):
     adapter_name = "qqbot_adapter"
     adapter_version = "1.5.0"
     adapter_description = "QQ 官方机器人适配器（小龙虾 Bot），基于 WebSocket OpCode 网关协议"
-    platform = "qqbot"
+    platform = "qq"
 
     def __init__(self, core_sink: CoreSink, plugin: QQBotAdapterPlugin | None = None, **kwargs: Any) -> None:
         """初始化 QQ Bot 适配器。
