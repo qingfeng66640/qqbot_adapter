@@ -77,6 +77,7 @@ class QQBotAdapter(BaseAdapter):
         self._message_handler: MessageHandler | None = None
         self._send_handler: SendHandler | None = None
         self._gateway_task: TaskInfo | None = None
+        self._reconnect_lock = asyncio.Lock()
         # 共享 HTTP 客户端：所有组件复用同一连接池，启用 keep-alive + HTTP/2
         self._http_client: httpx.AsyncClient | None = None
 
@@ -299,10 +300,14 @@ class QQBotAdapter(BaseAdapter):
         return self._gateway.is_connected
 
     async def reconnect(self) -> None:
-        """自定义重连逻辑。
+        """串行执行自定义重连逻辑。"""
+        async with self._reconnect_lock:
+            await self._reconnect()
 
-        停止网关后重新启动。
-        注意：resume 逻辑由 GatewayConnection 内部处理。
+    async def _reconnect(self) -> None:
+        """停止当前网关并重新启动连接。
+
+        Resume 逻辑由 GatewayConnection 内部处理。
         """
         logger.info("手动触发重连...")
 
@@ -323,6 +328,18 @@ class QQBotAdapter(BaseAdapter):
 
         if self._gateway:
             await self._gateway.stop()
+
+        if self._gateway_task and not self._gateway_task.is_done():
+            self._gateway_task.cancel()
+            gateway_task = self._gateway_task.task
+            if gateway_task is not None:
+                try:
+                    await gateway_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.warning("旧网关任务退出时抛出异常", exc_info=True)
+        self._gateway_task = None
 
         # 重新创建网关连接
         gateway = GatewayConnection(

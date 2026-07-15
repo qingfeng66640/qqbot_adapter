@@ -30,7 +30,7 @@ def _validate_known_user_type(user_type: str | None, *, allow_none: bool = False
     """校验已知用户类型。"""
     if allow_none and user_type is None:
         return
-    if user_type not in _KNOWN_USER_TYPES:
+    if not isinstance(user_type, str) or user_type not in _KNOWN_USER_TYPES:
         raise ValueError("user_type 必须为 'c2c' 或 'group'")
 
 
@@ -47,7 +47,7 @@ def _validate_send_parameters(
     content_name: str,
 ) -> str | None:
     """校验主动发送参数，失败时返回错误信息。"""
-    if target_type not in _TARGET_TYPES:
+    if not isinstance(target_type, str) or target_type not in _TARGET_TYPES:
         return "target_type 必须为 'user' 或 'group'"
     if not isinstance(target_id, str) or not target_id.strip():
         return "target_id 不能为空"
