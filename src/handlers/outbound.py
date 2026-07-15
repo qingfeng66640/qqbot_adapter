@@ -13,9 +13,9 @@ from mofox_wire import MessageEnvelope
 
 from src.app.plugin_system.api.log_api import get_logger
 
-from .chunked_upload import chunked_upload
-from .ssrf_guard import is_private_url
-from .streaming import StreamingController
+from ..messaging.chunked_upload import chunked_upload
+from ..messaging.streaming import StreamingController
+from ..ssrf_guard import is_private_url
 
 logger = get_logger("qqbot_adapter.send_handler")
 

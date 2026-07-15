@@ -25,11 +25,11 @@ from src.core.components.loader import register_plugin
 from src.kernel.concurrency import TaskInfo, get_task_manager
 
 from .config import QQBotAdapterConfig
-from .gateway import GatewayConnection
-from .token_manager import TokenManager
-from .message_handler import MessageHandler
-from .send_handler import SendHandler
-from .service import QQBotService
+from .services.qqbot_service import QQBotService
+from .src.gateway import GatewayConnection
+from .src.handlers.inbound import MessageHandler
+from .src.handlers.outbound import SendHandler
+from .src.token_manager import TokenManager
 
 logger = get_logger("qqbot_adapter")
 

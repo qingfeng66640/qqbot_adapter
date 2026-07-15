@@ -13,7 +13,7 @@ from typing import Any
 from src.app.plugin_system.base import BaseService
 from src.kernel.logger import get_logger
 
-from .known_users import (
+from ..src.known_users import (
     get_known_user,
     get_known_users_stats,
     list_known_users,

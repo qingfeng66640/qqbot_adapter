@@ -12,37 +12,60 @@
 
 ### 核心组件
 
-| 文件                    | 职责                                                                              |
-| ----------------------- | --------------------------------------------------------------------------------- |
-| `plugin.py`             | QQBotAdapter 主类，管理插件生命周期与组件协调                                     |
-| `gateway.py`            | WebSocket OpCode 网关连接，含握手/心跳/断线恢复/intents 降级                      |
-| `token_manager.py`      | access_token 获取与后台定时刷新                                                   |
-| `message_handler.py`    | QQ Dispatch 事件 → MessageEnvelope 转换                                           |
-| `send_handler.py`       | MessageEnvelope → QQ REST API 发送，含被动回复优化                                |
-| `streaming.py`          | C2C 流式消息控制器（打字机效果）                                                  |
-| `chunked_upload.py`     | 大文件分片上传                                                                    |
-| `known_users.py`        | 已知用户持久化存储（storage_api），支持跨场景昵称查找                             |
-| `ssrf_guard.py`         | SSRF 防护（URL 解析 + 内网 IP 检测）                                              |
-| `service.py`            | QQBotService 对外服务接口                                                         |
-| `config.py`             | 5-section 配置定义（plugin/bot/connection/features/http）                        |
+| 层级/文件 | 职责 |
+| --- | --- |
+| `plugin.py` | MoFox 装配入口：注册 Adapter/Service，管理共享 HTTP client 与组件生命周期 |
+| `config.py` | 5-section 配置定义（plugin/bot/connection/features/http） |
+| `services/qqbot_service.py` | 稳定的跨插件公共接口：主动消息、流式会话、已知用户与运行状态 |
+| `src/gateway.py` | QQ WebSocket OpCode 网关传输，含握手、心跳、断线恢复与 intents 降级 |
+| `src/token_manager.py` | access_token 获取、缓存与后台定时刷新 |
+| `src/handlers/inbound.py` | QQ Dispatch 事件 → `MessageEnvelope`，处理附件、用户记录与交互 ACK |
+| `src/handlers/outbound.py` | `MessageEnvelope`/Service 请求 → QQ REST API，处理回复、媒体、重试与限流 |
+| `src/messaging/streaming.py` | C2C 流式消息会话状态机与更新节流 |
+| `src/messaging/chunked_upload.py` | 大文件哈希、分片上传协议与进度模型 |
+| `src/known_users.py` | 已知用户内部持久化与跨场景昵称解析 |
+| `src/ssrf_guard.py` | 入站附件和出站远程媒体共用的 SSRF 防护 |
+
+`services/` 是供其他插件通过 ServiceManager 调用的稳定组件边界；`src/` 是 Adapter 私有实现。跨插件调用必须通过组件签名 `qqbot_adapter:service:qqbot` 获取 Service，不应直接导入 `src/` 下的类或函数。
+
+### 重构说明
+
+本次重构只调整插件内部模块边界，不改变组件签名、配置文件结构或 QQ 协议行为：
+
+- 根目录仅保留插件清单、配置和装配入口，避免生命周期代码与协议实现混杂。
+- `services/` 承载跨插件可调用的公共能力；Service 名称仍为 `qqbot`。
+- `src/handlers/` 按消息方向拆分入站转换与出站发送。
+- `src/messaging/` 集中流式会话和大文件分片上传等消息协议实现。
+- `src/gateway.py` 与 `src/token_manager.py` 分别负责网关连接和认证生命周期。
+- 原根目录 Python 模块路径不再作为兼容 API；外部插件应通过 ServiceManager 调用，不能依赖适配器内部文件位置。
+
+依赖方向保持单向：`plugin.py → services/ 与 src/`，`services/ → src/`，`src/handlers/ → src/messaging/ 与内部基础模块`。私有实现不会反向依赖插件装配入口。
 
 ## 项目结构
 
-```
+```text
 qqbot_adapter/
-├── __init__.py              # 包标识
-├── manifest.json            # 插件清单
-├── config.py                # 5-section 配置定义
-├── plugin.py                # 主插件文件（BaseAdapter + BasePlugin 实现）
-├── service.py               # QQBotService 对外服务
-├── gateway.py               # WebSocket 网关连接管理
-├── token_manager.py         # Token 获取与刷新
-├── message_handler.py       # 入站消息转换
-├── send_handler.py          # 出站消息发送
-├── streaming.py             # C2C 流式消息
-├── chunked_upload.py        # 大文件分片上传
-├── known_users.py           # 已知用户存储
-└── ssrf_guard.py            # SSRF 防护
+├── __init__.py
+├── manifest.json
+├── config.py
+├── plugin.py                  # MoFox 组件注册与依赖装配
+├── services/
+│   ├── __init__.py
+│   └── qqbot_service.py       # 跨插件公共 Service
+└── src/
+    ├── __init__.py
+    ├── gateway.py             # WebSocket 网关传输
+    ├── token_manager.py       # Token 生命周期
+    ├── known_users.py         # 内部用户存储
+    ├── ssrf_guard.py          # 网络安全校验
+    ├── handlers/
+    │   ├── __init__.py
+    │   ├── inbound.py         # QQ 事件入站转换
+    │   └── outbound.py        # QQ REST 出站发送
+    └── messaging/
+        ├── __init__.py
+        ├── streaming.py       # 流式消息协议
+        └── chunked_upload.py  # 大文件分片上传
 ```
 
 ## 快速开始

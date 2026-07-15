@@ -13,8 +13,8 @@ from mofox_wire.types import UserRole
 
 from src.app.plugin_system.api.log_api import get_logger
 
-from .ssrf_guard import is_private_url
-from .known_users import get_user_nickname, record_known_user
+from ..known_users import get_user_nickname, record_known_user
+from ..ssrf_guard import is_private_url
 
 logger = get_logger("qqbot_adapter.message_handler")
 
