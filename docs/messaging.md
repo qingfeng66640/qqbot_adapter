@@ -1,0 +1,121 @@
+# 消息能力与协议
+
+[返回 README](../README.md)
+
+本页描述适配器当前实际实现的消息路径和 QQ 请求格式，不代表 QQ 开放平台的全部理论能力。
+
+## 数据流
+
+### 入站
+
+```text
+QQ WebSocket Dispatch
+  → GatewayConnection
+  → QQBotAdapter.from_platform_message()
+  → MessageHandler.convert()
+  → MessageEnvelope
+  → Neo-MoFox CoreSink
+```
+
+当前主要处理：
+
+- `C2C_MESSAGE_CREATE`：C2C 私聊消息；
+- `GROUP_AT_MESSAGE_CREATE`：群聊 @机器人消息；
+- `GROUP_MESSAGE_CREATE`：普通群消息，是否放行由群聊门控配置决定；
+- `INTERACTION_CREATE`：发送基础 ACK，不生成 `MessageEnvelope`；
+- 好友添加、机器人进群等系统事件只记录日志。
+
+### 出站
+
+```text
+Neo-MoFox Core 回复或 QQBotService 主动调用
+  → SendHandler
+  → QQ REST API
+```
+
+Core 回复通过 `MessageEnvelope` 中的目标信息和 QQ metadata 选择 C2C 或群聊接口。公共 Service 可绕过 Core 会话，直接向指定 openid 发送主动消息。
+
+## 身份与会话
+
+| 场景 | 用户标识 | 会话标识 | 写入 `MessageEnvelope` |
+| --- | --- | --- | --- |
+| C2C | `author.user_openid` | 用户 openid | `from_user(user_openid, platform="qq")` |
+| 群聊 | `author.member_openid` | `group_openid` | `from_user(member_openid, platform="qq")` + `from_group(group_openid, platform="qq")` |
+
+QQ 官方机器人不会返回真实 QQ 号。`user_openid`、`member_openid` 和 `group_openid` 都是当前 Bot 视角下的标识，不能假设能在不同 Bot 之间复用。
+
+Adapter 的平台标识为 `qq`。若旧版本曾使用 `qqbot`，切换后框架会生成不同的会话 `stream_id`，既有会话历史不会自动迁移。多个 QQ Adapter 同时接入时，建议结合 `stream_adapter_affinity` 固定回复 Adapter。
+
+## 入站内容转换
+
+### 文本、引用和 @
+
+- 文本转换为 `type="text"` 消息段。
+- 引用消息内容会格式化为 `「引用用户名的消息：原文」` 并放在当前消息前。
+- `<@OPENID>` 会替换为可读的 `@<username：openid>`。
+- QQ 特殊表情标记会尽量解析为文本描述，无法解析时使用占位文本。
+
+### 附件
+
+| QQ 附件 | `MessageEnvelope` 消息段 | 行为 |
+| --- | --- | --- |
+| 图片 | `image` | 先校验 URL，尝试下载并转为 base64；失败时保留 URL |
+| 语音 | `voice` | 优先使用 `voice_wav_url`，下载失败时保留 URL |
+| 视频 | `video` | 保留 URL、文件名和大小信息 |
+| 文件 | `file` | 图片后缀会按图片处理，其他文件保留 URL、名称和大小 |
+| 未识别附件 | `unknown` | 保留类型、URL、名称和大小 |
+
+远程附件下载前会执行 SSRF 检查，阻止内网或其他不安全目标。若消息最终没有任何可用消息段，会添加 `[不支持的消息类型]` 文本占位。
+
+## 出站消息类型
+
+| 场景 | QQ 类型 | 请求体核心字段 |
+| --- | --- | --- |
+| 普通文本 | `msg_type=0` | `content` |
+| 普通 Markdown | `msg_type=2` | `markdown.content` |
+| 输入状态 | `msg_type=6` | `input_notify` |
+| 富媒体 | `msg_type=7` | `media.file_info` |
+
+普通文本和 Markdown 由 `features.markdown_support` 统一切换。文本、Markdown 和富媒体请求均携带 `msg_seq`，范围为 `0`～`65535`，超出后回绕。
+
+### 富媒体
+
+出站 `image`、`video`、`voice` 和 `file` 消息段会先上传，再使用返回的 `file_info` 发送 `msg_type=7` 消息：
+
+1. 向 C2C 或群文件接口上传 URL/base64 数据；
+2. 使用 `srv_send_msg=false` 获取 `file_info`；
+3. 向消息接口发送富媒体请求。
+
+远程 URL 上传同样会执行 SSRF 检查。群聊当前不发送普通文件（QQ 平台限制）；图片、视频和语音按各自媒体类型处理。媒体 URL 上传失败时，适配器会尝试将原始 URL 作为文本链接发送。
+
+内部还实现了本地大文件分片上传能力，但目前未通过 `QQBotService` 作为稳定公共接口开放。
+
+## 被动回复与主动消息
+
+Core 回复会读取入站 metadata 中的原始 `msg_id` 和时间戳：
+
+1. 消息仍处于 5 分钟窗口内时，优先携带 `msg_id` 进行被动回复；
+2. 同一 `msg_id` 在 1 小时内最多记录 4 次被动回复；
+3. 启用概率模式时，再按 `passive_reply_rate` 决定是否使用被动回复；
+4. 超时、超过次数或未命中概率时，发送不带 `msg_id` 的主动消息。
+
+主动消息仍受 QQ 平台的账号权限和限额约束。`QQBotService.send_proactive_*()` 始终发送主动消息，不携带原始 `msg_id`。
+
+## C2C 流式消息
+
+流式能力只支持 C2C 私聊，由 `QQBotService.start_streaming()` 显式启动，不会自动接入默认 AI 回复流程。
+
+协议行为：
+
+- 先发送 `msg_type=6` 的输入状态通知；
+- 调用 `/v2/users/{user_openid}/stream_messages`；
+- 固定 `input_mode="replace"`；
+- 固定 `content_type="markdown"`，不使用普通 Markdown 的 `msg_type=2`；
+- `input_state=1` 表示生成中，`input_state=10` 表示完成；
+- 每次更新发送当前完整文本，不能修改已经下发内容的前缀；
+- 同一流式会话共享一个 `msg_seq`，使用递增的 `index` 和首片返回的 `stream_msg_id`；
+- 更新最小间隔由 `streaming_update_interval_ms` 控制。
+
+必须同时启用 `features.streaming` 和 `features.markdown_support`。Markdown 关闭或首片启动失败时，Service 会返回失败结果，调用方应改用普通文本发送。
+
+`start_streaming()` 当前会返回内部 `StreamingController`，该 Controller 属于实验性接口，不承诺跨版本兼容。详见 [Service API](service-api.md#实验性流式接口)。

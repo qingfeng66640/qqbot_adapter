@@ -1,0 +1,186 @@
+# 常用配置指南
+
+[返回 README](../README.md)
+
+配置文件位于 `config/plugins/qqbot_adapter/config.toml`。本页说明常用配置和组合行为；字段约束以 [`config.py`](../config.py) 为准。
+
+## 最小配置
+
+```toml
+[plugin]
+enabled = true
+
+[bot]
+app_id = "你的 AppID"
+app_secret = "你的 AppSecret"
+bot_name = "我的机器人"
+
+[connection]
+env = "sandbox"
+intents = 33554432
+shard_count = 1
+
+[features]
+enable_group_message = true
+enable_c2c_message = true
+
+[http]
+http2 = true
+```
+
+- `app_id` 和 `app_secret` 必须使用 QQ 开放平台分配的有效凭证。
+- `sandbox` 适合开发测试；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。
+- `33554432` 对应 `GROUP_AND_C2C_EVENT`，用于群聊消息和 C2C 私聊消息。
+- 当前实现只创建一个 Gateway，`shard_count` 固定为 `1`，不支持多分片。
+- `enabled = false` 时 Adapter 与公共 Service 均不会注册。
+
+插件不会额外保存 AppSecret 明文副本。旧版本若曾生成 `data/credentials/*.json`，请确认不再需要后手动安全删除。
+
+## 消息范围
+
+```toml
+[features]
+enable_group_message = true
+enable_c2c_message = true
+require_mention = true
+ignore_other_mentions = false
+```
+
+| 配置 | 默认值 | 行为 |
+| --- | --- | --- |
+| `enable_group_message` | `true` | 是否接收群聊消息 |
+| `enable_c2c_message` | `true` | 是否接收 C2C 私聊消息 |
+| `require_mention` | `true` | 群聊中未 @机器人时忽略消息 |
+| `ignore_other_mentions` | `false` | 消息只 @了其他用户而未 @机器人时是否忽略 |
+
+`GROUP_AT_MESSAGE_CREATE` 会被视为已经 @机器人。若希望普通群消息和框架命令在未 @机器人时也能进入核心，请将 `require_mention` 设为 `false`。
+
+## 黑白名单与封禁
+
+```toml
+[features]
+group_list_type = "blacklist"
+group_list = []
+private_list_type = "blacklist"
+private_list = []
+ban_user_id = []
+```
+
+- `group_list` 填写 `group_openid`。
+- `private_list` 和 `ban_user_id` 填写用户 openid。
+- `blacklist`：列表中的目标被忽略。
+- `whitelist`：只处理列表中的目标。
+- 名单为空时不执行过滤，即使模式为 `whitelist` 也会放行。
+- `ban_user_id` 是全局用户封禁，优先于群聊和私聊名单。
+
+### 个人机器人
+
+```toml
+[features]
+group_list_type = "whitelist"
+group_list = ["自己的群 openid"]
+private_list_type = "whitelist"
+private_list = ["自己的用户 openid"]
+```
+
+### 公开服务
+
+```toml
+[features]
+group_list_type = "blacklist"
+group_list = []
+private_list_type = "blacklist"
+private_list = []
+```
+
+### 屏蔽特定用户
+
+```toml
+[features]
+ban_user_id = ["需要屏蔽的用户 openid"]
+```
+
+## Markdown 与流式消息
+
+```toml
+[features]
+markdown_support = true
+streaming = true
+streaming_update_interval_ms = 500
+```
+
+- `markdown_support = false`：普通文本使用 `msg_type=0`。
+- `markdown_support = true`：普通文本使用 `msg_type=2` 和 `markdown.content`。
+- `streaming` 只开放 C2C 流式能力，且不会自动接入 AI 回复；其他插件需通过 `QQBotService.start_streaming()` 显式触发。
+- QQ 流式接口固定使用 `content_type="markdown"`。因此 `streaming = true` 时还必须启用 `markdown_support`；否则流式启动会失败并由调用方改用普通发送。
+- `streaming_update_interval_ms` 范围为 `300`～`3000` 毫秒，表示每段更新刷新的最小间隔，不是逐字间隔。
+- `start_streaming()` 返回的 Controller 当前属于实验性接口，详见 [Service API](service-api.md#实验性流式接口)。
+
+## 被动回复概率
+
+```toml
+[features]
+enable_passive_reply_probability = false
+passive_reply_rate = 1.0
+```
+
+适配器收到消息后，会优先在 5 分钟窗口内携带原始 `msg_id` 进行被动回复。启用概率模式后，只有命中 `passive_reply_rate` 才使用被动回复，未命中时改用主动消息。
+
+- `passive_reply_rate` 范围为 `0.0`～`1.0`。
+- 关闭概率模式时，只要被动回复仍有效就会优先使用。
+- 同一 `msg_id` 在 1 小时内最多记录 4 次被动回复，超过后改用主动消息。
+- QQ 平台仍可能因账号权限或平台限额拒绝主动消息。
+
+## 私聊用户名映射
+
+QQ 官方 C2C 事件通常不返回用户名。可手动配置昵称：
+
+```toml
+[features]
+user_alias_map = [
+  "0D0C972A218610FF683F81FAEE647A2F:qf",
+]
+```
+
+昵称解析顺序为：
+
+1. `user_alias_map` 手动映射；
+2. 从群聊事件中学习到的昵称；
+3. 已有 C2C 记录中的昵称；
+4. `QQ用户_{openid 前 8 位}`。
+
+每项只按第一个冒号分隔，因此昵称本身可以包含冒号。
+
+## 调试日志
+
+```toml
+[features]
+debug_log_raw_payload = false
+debug_log_outbound_payload = false
+```
+
+- `debug_log_raw_payload`：记录 QQ 入站事件的完整 JSON。
+- `debug_log_outbound_payload`：以 debug 级别记录发往 QQ API 的 URL 和完整请求体，包括普通消息、媒体和流式请求。
+
+这些日志可能包含用户内容、openid、`msg_id` 等信息，只应在受控环境中临时启用。日志不会输出 Authorization 请求头，但仍不应公开分享未经脱敏的日志文件。
+
+## 常用 HTTP 配置
+
+```toml
+[http]
+max_keepalive_connections = 20
+max_connections = 50
+connect_timeout = 10.0
+request_timeout = 30.0
+http2 = true
+retry_max_attempts = 3
+```
+
+Adapter 内的 TokenManager、Gateway、入站下载、出站发送和流式控制器共享同一个 `httpx.AsyncClient`：
+
+- `max_keepalive_connections` 和 `max_connections` 控制连接池规模。
+- `connect_timeout` 控制建连超时，`request_timeout` 是默认请求超时。
+- `http2 = true` 需要 `h2`，服务端不支持时由 HTTP 客户端降级。
+- 网络错误按 HTTP 重试配置执行指数退避；QQ API 返回的 4xx/5xx 状态码不会按该策略自动重试。
+
+更多诊断方法见 [故障排查](troubleshooting.md)。
