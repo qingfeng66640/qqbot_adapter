@@ -69,7 +69,7 @@ bot_name = "我的机器人"
 [connection]
 env = "sandbox"           # sandbox(沙箱，无需IP白名单) / production(正式)
 intents = 33554432        # 33554432 = GROUP_AND_C2C_EVENT（群聊@+单聊）
-shard_count = 1
+shard_count = 1          # 当前仅支持单分片，固定为 1
 
 [features]
 enable_group_message = true
@@ -83,7 +83,7 @@ passive_reply_rate = 1.0                 # 被动回复概率（0.0-1.0）
 http2 = true              # 启用 HTTP/2（需 h2 包，框架自动安装）
 
 [plugin]
-enabled = true
+enabled = true           # 关闭后 Adapter 与 Service 均不注册
 ```
 
 ### 3. 启动
@@ -114,7 +114,7 @@ QQ Bot 适配器已就绪
 | ------------------------ | ------ | ----------- | -------------------------------------- |
 | `env`                    | string | `"sandbox"` | 环境：sandbox(沙箱) / production(正式) |
 | `intents`                | int    | `33554432`  | 事件订阅位掩码                         |
-| `shard_count`            | int    | `1`         | 分片总数（不涉及分片固定为 1）         |
+| `shard_count`            | int    | `1`         | 当前仅支持单分片，固定为 1              |
 | `reconnect_interval`     | float  | `5.0`       | 基础重连间隔（秒），实际使用指数退避   |
 | `max_reconnect_attempts` | int    | `0`         | 最大重连次数（0=无限）                 |
 

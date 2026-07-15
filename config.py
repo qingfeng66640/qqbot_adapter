@@ -77,11 +77,12 @@ class QQBotAdapterConfig(BaseConfig):
         )
         shard_count: int = Field(
             default=1,
-            description="分片总数，不涉及分片时固定为 1",
+            description="当前仅支持单分片，固定为 1",
             label="分片数",
             ge=1,
-            le=100,
+            le=1,
             tag="network",
+            disabled=True,
         )
         reconnect_interval: float = Field(
             default=5.0,

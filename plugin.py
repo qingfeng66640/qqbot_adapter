@@ -104,19 +104,16 @@ class QQBotAdapter(BaseAdapter):
         2. 创建 TokenManager 并获取首个 token
         3. 创建 GatewayConnection 并开始监听
         4. 设置 Dispatch 回调 → 父类 AdapterBase.on_platform_message() 处理
-        5. 注入自身到 plugin._adapter 供 Service 组件访问
+        5. 网关 READY 后绑定到 Plugin，供 Service 组件访问
         """
         logger.info("QQ Bot 适配器正在启动...")
 
         if not self.plugin or not self.plugin.config:
             raise RuntimeError("QQ Bot 适配器启动失败：缺少插件配置")
 
-        config = cast(QQBotAdapterConfig, self.plugin.config)
+        plugin = cast(QQBotAdapterPlugin, self.plugin)
+        config = cast(QQBotAdapterConfig, plugin.config)
         _validate_bot_identity(config)
-
-        # 将 adapter 实例注入到 plugin，便于 Service 组件访问
-        # QQBotAdapterPlugin.__init__ 已声明 _adapter，此处直接赋值
-        self.plugin._adapter = self
 
         # 创建共享 HTTP 客户端（启用 keep-alive + HTTP/2，所有组件复用）
         http_cfg = config.http
@@ -192,43 +189,53 @@ class QQBotAdapter(BaseAdapter):
 
         # 等待 READY
         if await gateway.wait_ready(timeout=30.0):
-            self.plugin.bind_adapter(self)
+            plugin.bind_adapter(self)
             logger.info("QQ Bot 适配器已就绪")
         else:
             logger.error("QQ Bot 适配器启动超时：未在 30 秒内收到 READY")
 
     async def on_adapter_unloaded(self) -> None:
-        """适配器卸载时的清理"""
+        """适配器卸载时清理资源并解除 Plugin 绑定。"""
         logger.info("QQ Bot 适配器正在关闭...")
 
-        # 停止网关
-        if self._gateway:
-            await self._gateway.stop()
-            self._gateway = None
-
-        # 取消后台网关任务
-        if self._gateway_task and not self._gateway_task.is_done():
-            self._gateway_task.cancel()
-            gateway_task = self._gateway_task.task
-            if gateway_task is not None:
+        try:
+            if self._gateway:
                 try:
-                    await gateway_task
-                except asyncio.CancelledError:
-                    pass
+                    await self._gateway.stop()
                 except Exception:
-                    logger.warning("网关任务取消时抛出异常", exc_info=True)
+                    logger.warning("网关停止异常", exc_info=True)
 
-        # 停止 token 管理器
-        if self._token_mgr:
-            await self._token_mgr.stop()
+            if self._gateway_task and not self._gateway_task.is_done():
+                self._gateway_task.cancel()
+                gateway_task = self._gateway_task.task
+                if gateway_task is not None:
+                    try:
+                        await gateway_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        logger.warning("网关任务取消时抛出异常", exc_info=True)
+
+            if self._token_mgr:
+                try:
+                    await self._token_mgr.stop()
+                except Exception:
+                    logger.warning("TokenManager 停止异常", exc_info=True)
+
+            if self._http_client is not None and not self._http_client.is_closed:
+                try:
+                    await self._http_client.aclose()
+                except Exception:
+                    logger.warning("HTTP 客户端关闭异常", exc_info=True)
+        finally:
+            if self.plugin:
+                plugin = cast(QQBotAdapterPlugin, self.plugin)
+                plugin.unbind_adapter(self)
+            self._gateway = None
+            self._gateway_task = None
             self._token_mgr = None
-
-        # 关闭共享 HTTP 客户端（释放连接池）
-        if self._http_client is not None and not self._http_client.is_closed:
-            try:
-                await self._http_client.aclose()
-            except Exception:
-                logger.warning("HTTP 客户端关闭异常", exc_info=True)
+            self._message_handler = None
+            self._send_handler = None
             self._http_client = None
 
         logger.info("QQ Bot 适配器已关闭")
@@ -299,26 +306,28 @@ class QQBotAdapter(BaseAdapter):
         """
         logger.info("手动触发重连...")
 
-        if self._gateway:
-            await self._gateway.stop()
-
         if not self.plugin or not self.plugin.config:
+            logger.error("插件配置不可用，无法重连")
+            return
+
+        if self._token_mgr is None:
+            logger.error("TokenManager 未初始化，无法重连")
+            return
+
+        if self._http_client is None or self._http_client.is_closed:
+            logger.error("HTTP 客户端未初始化或已关闭，无法重连")
             return
 
         config = cast(QQBotAdapterConfig, self.plugin.config)
+        await self._token_mgr.ensure_token()
 
-        # 确保 token 有效
-        if self._token_mgr:
-            await self._token_mgr.ensure_token()
-
-        if self._http_client is None:
-            logger.error("HTTP 客户端未初始化，无法重连")
-            return
+        if self._gateway:
+            await self._gateway.stop()
 
         # 重新创建网关连接
         gateway = GatewayConnection(
             app_id=config.bot.app_id,
-            token_provider=self._token_mgr.ensure_token if self._token_mgr else _noop_token,
+            token_provider=self._token_mgr.ensure_token,
             intents=config.connection.intents,
             http_client=self._http_client,
             shard=(0, config.connection.shard_count),
@@ -387,23 +396,12 @@ class QQBotAdapter(BaseAdapter):
         }
 
 
-async def _noop_token() -> str:
-    """无操作 token 提供者（fallback）。
-
-    `_token_mgr` 缺失时降级使用。返回空串会导致后续请求 401，
-    仅供 `reconnect()` 在 token_mgr 已被 stop 的极端场景兜底，
-    正常运行路径不应走到这里。
-    """
-    logger.warning("token_manager 未初始化，_noop_token 返回空串，后续请求将 401")
-    return ""
-
-
 @register_plugin
 class QQBotAdapterPlugin(BasePlugin):
     """QQ 小龙虾 Bot 适配器插件"""
 
     plugin_name = "qqbot_adapter"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_description = "对接腾讯 QQ 官方机器人（小龙虾 Bot），支持 AppID + AppSecret 认证"
     configs = [QQBotAdapterConfig]
 
@@ -418,12 +416,21 @@ class QQBotAdapterPlugin(BasePlugin):
         """返回 QQBotAdapter 实例（公共属性，供 Service 等外部组件使用）。"""
         return self._adapter
 
-    def get_components(self) -> list[type]:
-        """获取插件内所有组件类。
+    def bind_adapter(self, adapter: QQBotAdapter) -> None:
+        """绑定已就绪的 QQBotAdapter 实例。"""
+        self._adapter = adapter
 
-        Returns:
-            list[type]: 组件类列表
-        """
+    def unbind_adapter(self, adapter: QQBotAdapter) -> None:
+        """仅在实例匹配时解除 QQBotAdapter 绑定。"""
+        if self._adapter is adapter:
+            self._adapter = None
+
+    def get_components(self) -> list[type]:
+        """获取启用的插件组件类。"""
+        config = cast(QQBotAdapterConfig, self.config)
+        if not config.plugin.enabled:
+            return []
+
         return [
             QQBotAdapter,
             QQBotService,
