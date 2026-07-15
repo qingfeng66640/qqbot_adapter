@@ -22,6 +22,39 @@ from .known_users import (
 
 logger = get_logger("qqbot_adapter.service")
 
+_KNOWN_USER_TYPES = {"c2c", "group"}
+_TARGET_TYPES = {"user", "group"}
+
+
+def _validate_known_user_type(user_type: str | None, *, allow_none: bool = False) -> None:
+    """校验已知用户类型。"""
+    if allow_none and user_type is None:
+        return
+    if user_type not in _KNOWN_USER_TYPES:
+        raise ValueError("user_type 必须为 'c2c' 或 'group'")
+
+
+def _validate_non_empty(value: str, field_name: str) -> None:
+    """校验字符串参数非空。"""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} 不能为空")
+
+
+def _validate_send_parameters(
+    target_type: str,
+    target_id: str,
+    content: str,
+    content_name: str,
+) -> str | None:
+    """校验主动发送参数，失败时返回错误信息。"""
+    if target_type not in _TARGET_TYPES:
+        return "target_type 必须为 'user' 或 'group'"
+    if not isinstance(target_id, str) or not target_id.strip():
+        return "target_id 不能为空"
+    if not isinstance(content, str) or not content.strip():
+        return f"{content_name} 不能为空"
+    return None
+
 
 class QQBotService(BaseService):
     """QQ Bot 适配器对外服务。
@@ -78,6 +111,10 @@ class QQBotService(BaseService):
         Returns:
             用户记录列表
         """
+        _validate_known_user_type(user_type, allow_none=True)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+            raise ValueError("limit 必须为非负整数")
+
         return await list_known_users(
             account_id="default",
             user_type=user_type,
@@ -99,6 +136,8 @@ class QQBotService(BaseService):
         Returns:
             用户记录 dict 或 None
         """
+        _validate_known_user_type(user_type)
+        _validate_non_empty(openid, "openid")
         return await get_known_user("default", user_type, openid)
 
     async def get_known_users_stats(self) -> dict[str, int]:
@@ -111,6 +150,8 @@ class QQBotService(BaseService):
         openid: str,
     ) -> bool:
         """删除指定已知用户。"""
+        _validate_known_user_type(user_type)
+        _validate_non_empty(openid, "openid")
         return await remove_known_user("default", user_type, openid)
 
     # ============ 主动消息发送 ============
@@ -131,6 +172,12 @@ class QQBotService(BaseService):
         Returns:
             dict with success, message_id, error
         """
+        validation_error = _validate_send_parameters(
+            target_type, target_id, text, "text"
+        )
+        if validation_error:
+            return {"success": False, "error": validation_error}
+
         send_handler = self._get_send_handler()
         if send_handler is None:
             return {"success": False, "error": "SendHandler 未初始化"}
@@ -152,6 +199,12 @@ class QQBotService(BaseService):
         Returns:
             dict with success, message_id, error
         """
+        validation_error = _validate_send_parameters(
+            target_type, target_id, image_data, "image_data"
+        )
+        if validation_error:
+            return {"success": False, "error": validation_error}
+
         send_handler = self._get_send_handler()
         if send_handler is None:
             return {"success": False, "error": "SendHandler 未初始化"}
@@ -179,6 +232,28 @@ class QQBotService(BaseService):
             success=True 时 controller 为 StreamingController 实例，
             success=False 时 controller 为 None。
         """
+        if not isinstance(user_openid, str) or not user_openid.strip():
+            return {
+                "success": False,
+                "controller": None,
+                "error": "user_openid 不能为空",
+            }
+        if not isinstance(initial_text, str) or not initial_text.strip():
+            return {
+                "success": False,
+                "controller": None,
+                "error": "initial_text 不能为空",
+            }
+
+        config = getattr(self.plugin, "config", None)
+        features = getattr(config, "features", None)
+        if features is None or not features.streaming:
+            return {
+                "success": False,
+                "controller": None,
+                "error": "流式消息功能未启用",
+            }
+
         send_handler = self._get_send_handler()
         if send_handler is None:
             return {"success": False, "controller": None, "error": "SendHandler 未初始化"}
