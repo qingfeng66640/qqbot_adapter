@@ -23,7 +23,6 @@
 | `chunked_upload.py`     | 大文件分片上传                                                                    |
 | `known_users.py`        | 已知用户持久化存储（storage_api），支持跨场景昵称查找                             |
 | `ssrf_guard.py`         | SSRF 防护（URL 解析 + 内网 IP 检测）                                              |
-| `credential_backup.py`  | 凭证热重载备份                                                                    |
 | `service.py`            | QQBotService 对外服务接口                                                         |
 | `config.py`             | 5-section 配置定义（plugin/bot/connection/features/http）                        |
 
@@ -43,8 +42,7 @@ qqbot_adapter/
 ├── streaming.py             # C2C 流式消息
 ├── chunked_upload.py        # 大文件分片上传
 ├── known_users.py           # 已知用户存储
-├── ssrf_guard.py            # SSRF 防护
-└── credential_backup.py     # 凭证备份
+└── ssrf_guard.py            # SSRF 防护
 ```
 
 ## 快速开始
@@ -55,6 +53,8 @@ qqbot_adapter/
 
 - **AppID**: 应用 ID
 - **AppSecret**: 应用密钥
+
+插件仅使用配置中的 AppSecret 完成认证，不会额外创建明文凭证备份。旧版本若曾生成 `data/credentials/*.json`，请在确认不再需要后手动安全删除。
 
 ### 2. 创建配置文件
 

@@ -29,7 +29,6 @@ from .gateway import GatewayConnection
 from .token_manager import TokenManager
 from .message_handler import MessageHandler
 from .send_handler import SendHandler
-from .credential_backup import save_credential_backup
 from .service import QQBotService
 
 logger = get_logger("qqbot_adapter")
@@ -193,9 +192,8 @@ class QQBotAdapter(BaseAdapter):
 
         # 等待 READY
         if await gateway.wait_ready(timeout=30.0):
+            self.plugin.bind_adapter(self)
             logger.info("QQ Bot 适配器已就绪")
-            # 启动成功后保存凭证快照，供热重载恢复
-            save_credential_backup("default", config.bot.app_id, config.bot.app_secret)
         else:
             logger.error("QQ Bot 适配器启动超时：未在 30 秒内收到 READY")
 
@@ -341,7 +339,6 @@ class QQBotAdapter(BaseAdapter):
 
         if await gateway.wait_ready(timeout=30.0):
             logger.info("QQ Bot 适配器重连成功")
-            save_credential_backup("default", config.bot.app_id, config.bot.app_secret)
         else:
             logger.error("QQ Bot 适配器重连超时")
 
