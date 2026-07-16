@@ -122,6 +122,9 @@ qqbot_adapter/
 ├── config.py
 ├── plugin.py                  # 组件注册、依赖装配与生命周期
 ├── docs/                      # 用户、开发者和维护者文档
+├── tests/                     # 核心协议与安全边界测试
+├── tools/
+│   └── package_release.py     # 排除测试源码的构建发布工具
 ├── services/
 │   └── qqbot_service.py       # 稳定的跨插件 Service 边界
 └── src/                       # Adapter 私有实现

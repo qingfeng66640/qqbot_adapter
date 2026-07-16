@@ -29,6 +29,9 @@ qqbot_adapter/
 ├── plugin.py
 ├── services/
 │   └── qqbot_service.py
+├── tests/                     # 核心协议与安全边界单元测试
+├── tools/
+│   └── package_release.py     # 排除 tests/tools 的构建发布包装器
 └── src/
     ├── gateway.py
     ├── token_manager.py
@@ -174,6 +177,19 @@ Adapter 的手动 `reconnect()` 使用 `_reconnect_lock` 串行化：停止旧 G
 6. 清空 Gateway、TaskInfo、TokenManager、Handler 和 HTTP client 引用。
 
 `unbind_adapter()` 只在 Plugin 当前绑定的正是该实例时清除引用，避免旧 Adapter 的迟到卸载误伤新实例。
+
+## 测试与打包边界
+
+`tests/` 覆盖 Gateway、TokenManager、入站/出站消息、StreamingController、SSRF 和公共 Service。测试中的 QQ HTTP、WebSocket 和 DNS 均使用 mock，不读取真实凭证或访问外网。
+
+MPDT 0.6.0 默认会递归打包 `tests/`，因此维护者构建或发布时应使用：
+
+```bash
+python tools/package_release.py build
+python tools/package_release.py publish --owner <owner> --repo <repo>
+```
+
+包装器会在调用 MPDT 期间临时排除 `tests/`、`tools/` 与 `pytest.ini`，并在正常或异常退出后恢复 MPDT 的全局排除集合。直接运行裸 `mpdt plugin build` 或 `mpdt market package-update` 会把测试源码装入 `.mfp`，不应作为本插件的发布路径。
 
 ## 公共能力扩展原则
 
