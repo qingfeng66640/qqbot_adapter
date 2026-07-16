@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+from .conftest import FakeTaskInfo
+from ..src import gateway as gateway_module
+from ..src.gateway import GatewayConnection
+
+
+def make_gateway(*, intents: int = 1 << 25, env: str = "sandbox") -> GatewayConnection:
+    return GatewayConnection(
+        app_id="app",
+        token_provider=AsyncMock(return_value="token"),
+        intents=intents,
+        http_client=MagicMock(),
+        env=env,
+    )
+
+
+def test_intent_description_and_fallback_order() -> None:
+    intents = (1 << 1) | (1 << 25)
+    assert "GUILD_MEMBERS" in gateway_module._describe_intents(intents)
+    assert gateway_module._compute_fallback_intents(intents) == 1 << 25
+    assert gateway_module._compute_fallback_intents(1 << 26) == 1 << 26
+
+
+async def test_get_gateway_url_success_and_fallback() -> None:
+    gateway = make_gateway()
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {"url": "wss://gateway.test/ws"}
+    gateway._http_client.get = AsyncMock(return_value=response)
+
+    assert await gateway._get_gateway_url() == "wss://gateway.test/ws"
+    gateway._http_client.get.assert_awaited_once_with(
+        gateway_module.GATEWAY_URL_SANDBOX,
+        headers={"Authorization": "QQBot token"},
+        timeout=gateway_module.GATEWAY_FETCH_TIMEOUT,
+    )
+
+    gateway._http_client.get = AsyncMock(side_effect=httpx.ConnectError("down"))
+    assert await gateway._get_gateway_url() == gateway_module.FALLBACK_WSS_SANDBOX
+
+
+async def test_connect_passes_headers_and_creates_listener(monkeypatch: pytest.MonkeyPatch, fake_task_manager, fake_ws) -> None:
+    gateway = make_gateway()
+    gateway._get_gateway_url = AsyncMock(return_value="wss://gateway.test/ws")  # type: ignore[method-assign]
+    connect = AsyncMock(return_value=fake_ws)
+    monkeypatch.setattr(gateway_module.websockets, "connect", connect)
+    monkeypatch.setattr(gateway_module, "get_task_manager", lambda: fake_task_manager)
+
+    await gateway.connect()
+
+    connect.assert_awaited_once_with(
+        "wss://gateway.test/ws",
+        additional_headers={"Authorization": "QQBot token", "X-Union-Appid": "app"},
+        max_size=32 * 1024 * 1024,
+        ping_interval=None,
+    )
+    assert gateway._ws is fake_ws
+    assert fake_task_manager.created[0][1] == "qqbot_gateway_listen"
+
+
+async def test_payload_validation_and_sequence_update() -> None:
+    gateway = make_gateway()
+    gateway._last_seq = 5
+    await gateway._handle_payload("invalid")
+    await gateway._handle_payload({"op": 11, "s": True})
+    assert gateway.last_seq == 5
+    await gateway._handle_payload({"op": 11, "s": 9})
+    assert gateway.last_seq == 9
+
+
+async def test_hello_identify_or_resume(monkeypatch: pytest.MonkeyPatch, fake_task_manager) -> None:
+    gateway = make_gateway()
+    gateway._send_identify = AsyncMock()  # type: ignore[method-assign]
+    gateway._send_resume = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr(gateway_module, "get_task_manager", lambda: fake_task_manager)
+
+    await gateway._handle_hello({"heartbeat_interval": 1000})
+    gateway._send_identify.assert_awaited_once()
+    gateway._send_resume.assert_not_awaited()
+
+    gateway._session_id = "session"
+    gateway._last_seq = 3
+    await gateway._handle_hello({"heartbeat_interval": 2000})
+    gateway._send_resume.assert_awaited_once()
+    assert [name for _, name in fake_task_manager.created] == [
+        "qqbot_gateway_heartbeat",
+        "qqbot_gateway_heartbeat",
+    ]
+
+
+async def test_ready_resumed_and_dispatch_callback() -> None:
+    gateway = make_gateway()
+    callback = AsyncMock()
+    gateway.set_dispatch_callback(callback)
+
+    await gateway._handle_dispatch(
+        {"session_id": "session", "user": {"id": "bot", "username": "name"}},
+        1,
+        "READY",
+    )
+    assert gateway.is_connected is False  # READY 无 WS 时仍不视为连接
+    assert gateway.session_id == "session"
+    assert gateway.bot_user["id"] == "bot"
+    assert gateway._ready_event.is_set()
+
+    await gateway._handle_dispatch("", 2, "RESUMED")
+    assert gateway._ready_event.is_set()
+
+    await gateway._handle_dispatch({"id": "m"}, 7, "C2C_MESSAGE_CREATE")
+    callback.assert_awaited_once_with("C2C_MESSAGE_CREATE", {"id": "m"}, 7)
+
+
+async def test_invalid_session_paths(fake_ws) -> None:
+    gateway = make_gateway(intents=(1 << 1) | (1 << 25))
+    gateway._ws = fake_ws
+    gateway._running = True
+    gateway._send_identify = AsyncMock()  # type: ignore[method-assign]
+    gateway._session_id = "session"
+    gateway._last_seq = 5
+    gateway._ready_event.set()
+
+    await gateway._handle_invalid_session()
+    assert gateway.session_id is None
+    assert gateway.last_seq is None
+    gateway._send_identify.assert_awaited_once()
+
+    gateway._session_id = None
+    gateway._intents = (1 << 1) | (1 << 25)
+    gateway._listen_task = FakeTaskInfo(done=False)
+    gateway._ws = fake_ws
+    await gateway._handle_invalid_session()
+    assert gateway._intents == 1 << 25
+    assert fake_ws.closed is True
+
+    gateway._intents = 1 << 26
+    gateway._running = True
+    await gateway._handle_invalid_session()
+    assert gateway._running is False
+
+
+async def test_send_identify_and_resume(fake_ws) -> None:
+    gateway = make_gateway()
+    gateway._ws = fake_ws
+    await gateway._send_identify()
+    identify = json.loads(fake_ws.sent[-1])
+    assert identify["op"] == 2
+    assert identify["d"]["token"] == "QQBot token"
+    assert identify["d"]["shard"] == [0, 1]
+
+    gateway._session_id = "session"
+    gateway._last_seq = 8
+    await gateway._send_resume()
+    resume = json.loads(fake_ws.sent[-1])
+    assert resume == {"op": 6, "d": {"token": "QQBot token", "session_id": "session", "seq": 8}}
+
+
+async def test_stop_cancels_tasks_and_closes_ws(fake_ws) -> None:
+    gateway = make_gateway()
+
+    async def forever() -> None:
+        await asyncio.Event().wait()
+
+    heartbeat = asyncio.create_task(forever())
+    listener = asyncio.create_task(forever())
+    gateway._heartbeat_task = FakeTaskInfo(heartbeat)
+    gateway._listen_task = FakeTaskInfo(listener)
+    gateway._ws = fake_ws
+    gateway._ready_event.set()
+
+    await gateway.stop()
+    assert heartbeat.cancelled()
+    assert listener.cancelled()
+    assert fake_ws.closed is True
+    assert gateway._ws is None
+    assert not gateway._ready_event.is_set()
+
+
+async def test_wait_ready_success_and_timeout() -> None:
+    gateway = make_gateway()
+    gateway._ready_event.set()
+    assert await gateway.wait_ready(0.01) is True
+    gateway._ready_event.clear()
+    assert await gateway.wait_ready(0.001) is False

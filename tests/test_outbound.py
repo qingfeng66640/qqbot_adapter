@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+from ..src.handlers import outbound as outbound_module
+from ..src.handlers.outbound import SendHandler, _ReplyLimiter
+
+
+def make_handler(token_provider, **kwargs) -> SendHandler:
+    return SendHandler(
+        token_provider=token_provider,
+        http_client=MagicMock(),
+        retry_max_attempts=kwargs.pop("retry_max_attempts", 2),
+        retry_backoff_base=0.1,
+        retry_backoff_max=1.0,
+        retry_jitter=0.0,
+        **kwargs,
+    )
+
+
+def test_reply_limiter_limit_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    limiter = _ReplyLimiter()
+    monkeypatch.setattr(outbound_module.time, "time", lambda: 100.0)
+    for remaining in (4, 3, 2, 1):
+        allowed, current, _ = limiter.check("msg")
+        assert allowed is True
+        assert current == remaining
+        limiter.record("msg")
+    assert limiter.check("msg")[:2] == (False, 0)
+
+    monkeypatch.setattr(outbound_module.time, "time", lambda: 4000.0)
+    assert limiter.check("msg")[0] is True
+
+
+def test_text_body_and_sequence_wrap(token_provider) -> None:
+    handler = make_handler(token_provider)
+    assert handler._build_text_body("hello") == {"content": "hello", "msg_type": 0, "msg_seq": 1}
+    handler._markdown_support = True
+    assert handler._build_text_body("hello") == {"msg_type": 2, "markdown": {"content": "hello"}, "msg_seq": 2}
+    handler._msg_seq_counter = 65535
+    assert handler._get_next_msg_seq() == 0
+
+
+def test_passive_reply_window_and_probability(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
+    handler = make_handler(token_provider)
+    recent = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+    old = (datetime.now(timezone.utc) - timedelta(seconds=301)).isoformat()
+    assert handler._can_passive_reply("msg", recent) is True
+    assert handler._can_passive_reply("msg", old) is False
+    assert handler._can_passive_reply("", recent) is False
+
+    handler._enable_passive_reply_probability = True
+    handler._passive_reply_rate = 0.5
+    monkeypatch.setattr(outbound_module.random, "random", lambda: 0.4)
+    assert handler._should_use_passive_reply("msg", True) is True
+    monkeypatch.setattr(outbound_module.random, "random", lambda: 0.6)
+    assert handler._should_use_passive_reply("msg", True) is False
+
+
+async def test_post_api_success_204_and_401_retry(token_provider) -> None:
+    handler = make_handler(token_provider)
+    headers = {"Authorization": "QQBot old", "Content-Type": "application/json"}
+
+    success = MagicMock(status_code=200, content=b"{}")
+    success.raise_for_status.return_value = None
+    success.json.return_value = {"id": "m"}
+    handler._http_client.post = AsyncMock(return_value=success)
+    assert await handler._post_api("https://api.test", headers, {"x": 1}) == {"id": "m"}
+
+    empty = MagicMock(status_code=204, content=b"")
+    empty.raise_for_status.return_value = None
+    handler._http_client.post = AsyncMock(return_value=empty)
+    assert await handler._post_api("https://api.test", headers, {}) == {}
+
+    unauthorized = MagicMock(status_code=401, content=b"")
+    unauthorized.raise_for_status.side_effect = AssertionError("first response should be retried")
+    retry = MagicMock(status_code=200, content=b"{}")
+    retry.raise_for_status.return_value = None
+    retry.json.return_value = {"id": "new"}
+    token_provider.access_token = "new-token"
+    handler._http_client.post = AsyncMock(side_effect=[unauthorized, retry])
+    assert await handler._post_api("https://api.test", headers, {}) == {"id": "new"}
+    assert headers["Authorization"] == "QQBot old"
+    assert handler._http_client.post.await_args_list[1].kwargs["headers"]["Authorization"] == "QQBot new-token"
+
+
+async def test_post_api_network_retries_but_http_errors_do_not(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
+    handler = make_handler(token_provider, retry_max_attempts=2)
+    monkeypatch.setattr(outbound_module.asyncio, "sleep", AsyncMock())
+    request = httpx.Request("POST", "https://api.test")
+    success = httpx.Response(200, request=request, json={"ok": True})
+    handler._http_client.post = AsyncMock(side_effect=[httpx.ConnectError("down", request=request), success])
+    assert await handler._post_api("https://api.test", {}, {}) == {"ok": True}
+    assert handler._http_client.post.await_count == 2
+
+    error = httpx.Response(500, request=request, text="server")
+    handler._http_client.post = AsyncMock(return_value=error)
+    with pytest.raises(httpx.HTTPStatusError):
+        await handler._post_api("https://api.test", {}, {})
+    assert handler._http_client.post.await_count == 1
+
+
+async def test_send_text_passive_and_proactive(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(return_value={})  # type: ignore[method-assign]
+    handler._reply_limiter.record = MagicMock()
+    headers = {"Authorization": "QQBot token"}
+
+    await handler._send_text_message(headers, "user", "u", "hello", "msg", True)
+    body = handler._post_api.await_args.args[2]
+    assert body["msg_id"] == "msg"
+    handler._reply_limiter.record.assert_called_once_with("msg")
+
+    await handler._send_text_message(headers, "group", "g", "hello", "msg", False)
+    assert "msg_id" not in handler._post_api.await_args.args[2]
+
+
+async def test_media_ssrf_and_url_fallback(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(side_effect=RuntimeError("upload failed"))  # type: ignore[method-assign]
+    handler._send_fallback_link = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr(outbound_module, "is_private_url", AsyncMock(return_value=False))
+
+    await handler._send_media_message({}, "user", "u", "https://example.test/a.png", 1, "msg", True)
+    handler._send_fallback_link.assert_awaited_once()
+
+    outbound_module.is_private_url = AsyncMock(return_value=True)
+    handler._post_api.reset_mock()
+    await handler._send_media_message({}, "user", "u", "http://127.0.0.1/a", 1, "msg", True)
+    handler._post_api.assert_not_awaited()
+
+
+async def test_proactive_text_and_image(token_provider, monkeypatch: pytest.MonkeyPatch) -> None:
+    handler = make_handler(token_provider, markdown_support=True)
+    handler._post_api = AsyncMock(side_effect=[{"id": "text-id"}, {"file_info": "file"}, {"id": "image-id"}])  # type: ignore[method-assign]
+    monkeypatch.setattr(outbound_module, "is_private_url", AsyncMock(return_value=False))
+
+    assert await handler.send_proactive_text("user", "u", "hello") == {"success": True, "message_id": "text-id"}
+    assert handler._post_api.await_args_list[0].args[2]["msg_type"] == 2
+
+    assert await handler.send_proactive_image("group", "g", "https://example.test/a.png") == {
+        "success": True,
+        "message_id": "image-id",
+    }
+    image_body = handler._post_api.await_args_list[2].args[2]
+    assert image_body["msg_type"] == 7
+    assert image_body["content"] == ""
+
+
+async def test_send_stream_paths(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
+    handler = make_handler(token_provider, markdown_support=False)
+    assert await handler.send_stream("hello", "u", "event", "msg") is None
+
+    controller = MagicMock()
+    controller.send_input_notify = AsyncMock()
+    controller.start = AsyncMock(return_value=True)
+    controller_cls = MagicMock(return_value=controller)
+    monkeypatch.setattr(outbound_module, "StreamingController", controller_cls)
+    handler._markdown_support = True
+    assert await handler.send_stream("hello", "u", "event", "msg") is controller
+    controller.send_input_notify.assert_awaited_once()
+    controller.start.assert_awaited_once_with("hello")
+    assert controller_cls.call_args.kwargs["seq_provider"].__self__ is handler
+
+
+async def test_chunked_upload_delegation(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
+    handler = make_handler(token_provider)
+    upload = AsyncMock(return_value={"file_info": "x"})
+    monkeypatch.setattr(outbound_module, "chunked_upload", upload)
+
+    assert await handler.upload_media_chunked("user", "u", "a.bin", 4) == {"file_info": "x"}
+    assert upload.await_args.kwargs["target_type"] == "user"
+    assert upload.await_args.kwargs["http_client"] is handler._http_client
