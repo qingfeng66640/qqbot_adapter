@@ -14,7 +14,7 @@ from typing import Any, Callable, Awaitable
 import httpx
 
 from src.app.plugin_system.api.log_api import get_logger
-from src.kernel.concurrency import get_task_manager
+from src.kernel.concurrency import TaskInfo, get_task_manager
 
 logger = get_logger("qqbot_adapter.streaming")
 
@@ -77,6 +77,7 @@ class StreamingController:
         self._pending_text: str | None = None
         # 标记是否已有 delayed_flush 在等待，避免节流窗口内多次 update 重复创建任务
         self._flush_pending: bool = False
+        self._delayed_flush_task: TaskInfo | None = None
 
         # 统计
         self.sent_chunks: int = 0
@@ -219,7 +220,7 @@ class StreamingController:
             if not self._flush_pending:
                 self._flush_pending = True
                 tm = get_task_manager()
-                tm.create_task(
+                self._delayed_flush_task = tm.create_task(
                     self._delayed_flush(self._throttle_ms - elapsed),
                     name="qqbot_stream_flush",
                 )
@@ -232,6 +233,17 @@ class StreamingController:
         """
         if self._is_done:
             return
+
+        if self._delayed_flush_task and not self._delayed_flush_task.is_done():
+            self._delayed_flush_task.cancel()
+            delayed_task = self._delayed_flush_task.task
+            if delayed_task is not None and delayed_task is not asyncio.current_task():
+                try:
+                    await delayed_task
+                except asyncio.CancelledError:
+                    pass
+        self._delayed_flush_task = None
+        self._flush_pending = False
 
         if text is not None:
             self._pending_text = text
@@ -246,6 +258,7 @@ class StreamingController:
             await self._flush()
         finally:
             self._flush_pending = False
+            self._delayed_flush_task = None
 
     async def _flush(self, final: bool = False) -> None:
         """发送一次流式更新。

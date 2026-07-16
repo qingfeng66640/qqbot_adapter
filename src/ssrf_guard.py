@@ -31,19 +31,20 @@ _PRIVATE_NETWORKS = [
 
 
 def _is_in_private_networks(addr: ipaddress._BaseAddress) -> bool:
-    """检查 IP 是否在内网/私有段内。
+    """检查 IP 是否属于不可安全访问的非公网地址。
 
     处理 IPv4-mapped IPv6 地址（如 ::ffff:10.0.0.1），
     避免 IPv4 私有地址通过 IPv6 形式绕过检查。
     """
-    # IPv4-mapped IPv6：转换为 IPv4 再判断
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
 
-    for net in _PRIVATE_NETWORKS:
-        if addr in net:
-            return True
-    return False
+    return (
+        not addr.is_global
+        or addr.is_multicast
+        or addr.is_unspecified
+        or any(addr in net for net in _PRIVATE_NETWORKS)
+    )
 
 
 def _resolve_hostname(hostname: str) -> list[str]:
