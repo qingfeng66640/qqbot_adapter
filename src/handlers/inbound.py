@@ -1,9 +1,10 @@
 """QQ Bot 入站消息处理器：将 QQ Dispatch 事件转换为 MessageEnvelope"""
 from __future__ import annotations
 
+import base64
+import copy
 import json
 import re
-import base64
 from typing import Any
 
 import httpx
@@ -12,6 +13,7 @@ from mofox_wire.builder import MessageBuilder
 from mofox_wire.types import UserRole
 
 from src.app.plugin_system.api.log_api import get_logger
+from src.kernel.event import get_event_bus
 
 from ..known_users import get_user_nickname, record_known_user
 from ..ssrf_guard import is_private_url
@@ -27,6 +29,7 @@ EVENT_FRIEND_DEL = "FRIEND_DEL"
 EVENT_GROUP_ADD_ROBOT = "GROUP_ADD_ROBOT"
 EVENT_GROUP_DEL_ROBOT = "GROUP_DEL_ROBOT"
 EVENT_INTERACTION_CREATE = "INTERACTION_CREATE"
+QQBOT_INTERACTION_CREATE_EVENT = "qqbot_adapter.interaction_create"
 
 
 class MessageHandler:
@@ -34,7 +37,7 @@ class MessageHandler:
 
     将 QQ 官方 Bot 的 Dispatch 事件 JSON 转换为 Neo-MoFox 的 MessageEnvelope。
     支持单聊 (C2C_MESSAGE_CREATE) 和群聊消息 (GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE)。
-    支持按钮交互事件 (INTERACTION_CREATE) 的基本 ACK。
+    INTERACTION_CREATE 通过专用 EventBus 事件开放，不生成 MessageEnvelope。
 
     群聊事件 author.username 可直接使用；C2C 事件不返回 username，
     需通过 `get_user_nickname` 跨场景查找（手动映射 > 群聊学习 > 兜底）。
@@ -43,17 +46,14 @@ class MessageHandler:
     权限检查。本处理器不在入队前拦截 / 开头的消息，也不做任何命令旁路逻辑。
     """
 
-    def __init__(self, token_provider: Any = None, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, http_client: httpx.AsyncClient | None = None) -> None:
         """初始化消息处理器。
 
         Args:
-            token_provider: 可选，async callable 返回 access_token。
-                           用于 INTERACTION_CREATE ACK 等场景。
             http_client: 共享的 httpx.AsyncClient（由 QQBotAdapter 注入），
-                        用于下载附件与发送 ACK。None 时回退到独立 client
-                       （仅用于单元测试，生产路径由 plugin 注入共享 client）。
+                         用于下载附件。None 时回退到独立 client
+                         （仅用于单元测试，生产路径由 plugin 注入共享 client）。
         """
-        self._token_provider = token_provider
         self._http_client = http_client
 
     async def convert(
@@ -617,58 +617,70 @@ class MessageHandler:
         d: dict[str, Any],
         features_config: Any,
     ) -> None:
-        """处理 INTERACTION_CREATE 事件（按钮交互回调）。
+        """将 INTERACTION_CREATE 标准化后发布给扩展插件。"""
+        self._maybe_log_payload(d, EVENT_INTERACTION_CREATE, features_config)
 
-        向 QQ 平台发送 ACK 回应，避免客户端按钮持续 loading。
-        仅做最基础的 ACK，复杂的审批/配置更新逻辑由上层处理。
-
-        Args:
-            d: 交互事件数据
-            features_config: 功能特性配置
-        """
-        interaction_id = d.get("id", "")
-        if not interaction_id:
-            logger.warning("收到 INTERACTION_CREATE 但没有 id")
+        interaction_id = d.get("id")
+        if not isinstance(interaction_id, str) or not interaction_id.strip():
+            logger.warning("收到 INTERACTION_CREATE 但没有有效 id，已跳过发布")
             return
+        interaction_id = interaction_id.strip()
 
-        scene = d.get("scene", "")
-        chat_type = d.get("chat_type", 0)
-        scene_desc = scene or {0: "guild", 1: "group", 2: "c2c"}.get(chat_type, "unknown")
-        button_data = d.get("data", {}).get("resolved", {}).get("button_data", "")
+        interaction_type = d.get("type")
+        if not isinstance(interaction_type, int) or isinstance(interaction_type, bool):
+            interaction_type = None
+        scene = d.get("scene")
+        scene = scene if isinstance(scene, str) else ""
+        chat_type = d.get("chat_type")
+        if not isinstance(chat_type, int) or isinstance(chat_type, bool):
+            chat_type = None
 
-        logger.info(f"收到 INTERACTION_CREATE: id={interaction_id}, scene={scene_desc}, button_data={button_data[:80] if button_data else 'N/A'}")
+        data = d.get("data")
+        data = data if isinstance(data, dict) else {}
+        resolved = data.get("resolved")
+        resolved = resolved if isinstance(resolved, dict) else {}
+        button_id = resolved.get("button_id")
+        button_id = button_id if isinstance(button_id, str) else ""
+        button_data = resolved.get("button_data")
+        button_data = button_data if isinstance(button_data, str) else ""
 
-        # 发送 ACK 回应（code=0 表示成功）
-        if self._token_provider:
-            try:
-                token = await self._token_provider()
-                await self._acknowledge_interaction(token, interaction_id)
-            except Exception:
-                logger.warning(f'INTERACTION_CREATE ACK 失败 (id={interaction_id})，token_provider 不可用或 API 调用失败')
-        else:
-            logger.debug(f'INTERACTION_CREATE (id={interaction_id})：无 token_provider，跳过 ACK')
+        target_type = ""
+        target_id = ""
+        operator_openid = ""
+        if scene == "c2c" or chat_type == 2:
+            target_type = "user"
+            user_openid = d.get("user_openid")
+            if isinstance(user_openid, str):
+                target_id = user_openid
+                operator_openid = user_openid
+        elif scene == "group" or chat_type == 1:
+            target_type = "group"
+            group_openid = d.get("group_openid")
+            member_openid = d.get("group_member_openid")
+            target_id = group_openid if isinstance(group_openid, str) else ""
+            operator_openid = member_openid if isinstance(member_openid, str) else ""
+        elif scene == "guild" or chat_type == 0:
+            target_type = "guild"
+            guild_id = d.get("guild_id")
+            target_id = guild_id if isinstance(guild_id, str) else ""
+            user_id = resolved.get("user_id")
+            operator_openid = user_id if isinstance(user_id, str) else ""
 
-    async def _acknowledge_interaction(self, token: str, interaction_id: str) -> None:
-        """发送 INTERACTION_CREATE ACK 到 QQ API。
-
-        PUT /interactions/{interaction_id} with code=0.
-
-        QQ API 要求 ACK 必须发往正式域名 ``api.sgroup.qq.com``，与发送消息
-        用的 ``sandbox.api.sgroup.qq.com`` 不同，因此这里硬编码正式域名。
-        """
-        api_base = "https://api.sgroup.qq.com"
-        url = f"{api_base}/interactions/{interaction_id}"
-        headers = {
-            "Authorization": f"QQBot {token}",
-            "Content-Type": "application/json",
+        params = {
+            "event_id": interaction_id,
+            "interaction_id": interaction_id,
+            "interaction_type": interaction_type,
+            "scene": scene,
+            "chat_type": chat_type,
+            "target_type": target_type,
+            "target_id": target_id,
+            "operator_openid": operator_openid,
+            "button_id": button_id,
+            "button_data": button_data,
+            "raw_event": copy.deepcopy(d),
         }
-
-        if self._http_client is not None:
-            response = await self._http_client.put(url, headers=headers, json={"code": 0}, timeout=10.0)
-        else:
-            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-                response = await client.put(url, headers=headers, json={"code": 0})
-        if response.status_code in (200, 204):
-            logger.debug(f"INTERACTION_CREATE ACK 成功: {interaction_id}")
-        else:
-            logger.warning(f'INTERACTION_CREATE ACK 返回非预期状态码: {response.status_code} for {interaction_id}')
+        await get_event_bus().publish(QQBOT_INTERACTION_CREATE_EVENT, params)
+        logger.info(
+            f"已发布 INTERACTION_CREATE: id={interaction_id} "
+            f"type={interaction_type} scene={scene or 'unknown'}"
+        )

@@ -156,7 +156,6 @@ class QQBotAdapter(BaseAdapter):
 
         # 创建消息处理器
         self._message_handler = MessageHandler(
-            token_provider=token_mgr.ensure_token,
             http_client=self._http_client,
         )
 
