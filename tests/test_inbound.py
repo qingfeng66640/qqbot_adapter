@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import base64
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+from src.kernel.event import EventDecision, get_event_bus
 
 from ..src.handlers import inbound as inbound_module
 from ..src.handlers.inbound import MessageHandler
@@ -120,20 +121,163 @@ async def test_empty_message_gets_placeholder() -> None:
     assert await handler._build_segments("", []) == [{"type": "text", "data": "[不支持的消息类型]"}]
 
 
-async def test_interaction_ack_uses_production_endpoint(features) -> None:
-    response = SimpleNamespace(status_code=204)
-    client = MagicMock()
-    client.put = AsyncMock(return_value=response)
-    token_provider = AsyncMock(return_value="token")
-    handler = MessageHandler(token_provider=token_provider, http_client=client)
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {
+                "id": "c2c-id",
+                "type": 11,
+                "scene": "c2c",
+                "chat_type": 2,
+                "user_openid": "user",
+                "data": {
+                    "resolved": {
+                        "button_id": "confirm",
+                        "button_data": "todo:confirm:1",
+                    }
+                },
+            },
+            {"target_type": "user", "target_id": "user", "operator_openid": "user"},
+        ),
+        (
+            {
+                "id": "group-id",
+                "type": 12,
+                "scene": "group",
+                "chat_type": 1,
+                "group_openid": "group",
+                "group_member_openid": "member",
+                "data": {"resolved": {}},
+            },
+            {"target_type": "group", "target_id": "group", "operator_openid": "member"},
+        ),
+        (
+            {
+                "id": "guild-id",
+                "type": 18,
+                "scene": "guild",
+                "chat_type": 0,
+                "guild_id": "guild",
+                "channel_id": "channel",
+                "data": {"resolved": {"user_id": "guild-user"}},
+            },
+            {"target_type": "guild", "target_id": "guild", "operator_openid": "guild-user"},
+        ),
+    ],
+)
+async def test_interaction_publishes_standard_event(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+    payload: dict,
+    expected: dict[str, str],
+) -> None:
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
+    handler = MessageHandler(http_client=MagicMock())
 
-    assert await handler.convert("INTERACTION_CREATE", {"id": "i-1", "data": {}}, "qq", features) is None
-    client.put.assert_awaited_once_with(
-        "https://api.sgroup.qq.com/interactions/i-1",
-        headers={"Authorization": "QQBot token", "Content-Type": "application/json"},
-        json={"code": 0},
-        timeout=10.0,
-    )
+    original_nested = payload["data"]["resolved"].copy()
+    assert await handler.convert("INTERACTION_CREATE", payload, "qq", features) is None
+
+    bus.publish.assert_awaited_once()
+    event_name, params = bus.publish.await_args.args
+    assert event_name == inbound_module.QQBOT_INTERACTION_CREATE_EVENT
+    assert set(params) == {
+        "event_id",
+        "interaction_id",
+        "interaction_type",
+        "scene",
+        "chat_type",
+        "target_type",
+        "target_id",
+        "operator_openid",
+        "button_id",
+        "button_data",
+        "raw_event",
+    }
+    assert params["event_id"] == payload["id"]
+    assert params["interaction_id"] == payload["id"]
+    assert params["interaction_type"] == payload["type"]
+    assert {key: params[key] for key in expected} == expected
+    assert params["raw_event"] == payload
+    assert params["raw_event"] is not payload
+    assert params["raw_event"]["data"] is not payload["data"]
+
+    payload["data"]["resolved"]["changed"] = True
+    assert params["raw_event"]["data"]["resolved"] == original_nested
+    handler._http_client.put.assert_not_called()
+
+
+async def test_interaction_invalid_fields_and_missing_id(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+) -> None:
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
+    handler = MessageHandler()
+
+    for payload in ({}, {"id": " "}, {"id": 123}):
+        assert await handler.convert("INTERACTION_CREATE", payload, "qq", features) is None
+    bus.publish.assert_not_awaited()
+
+    payload = {
+        "id": "event",
+        "type": True,
+        "scene": 1,
+        "chat_type": "2",
+        "data": {"resolved": "invalid"},
+    }
+    assert await handler.convert("INTERACTION_CREATE", payload, "qq", features) is None
+    params = bus.publish.await_args.args[1]
+    assert params["interaction_type"] is None
+    assert params["scene"] == ""
+    assert params["chat_type"] is None
+    assert params["target_type"] == ""
+    assert params["button_id"] == ""
+    assert params["button_data"] == ""
+
+
+async def test_interaction_reaches_real_event_bus_subscriber(features) -> None:
+    bus = get_event_bus()
+    received: dict = {}
+
+    async def subscriber(event_name: str, params: dict) -> tuple[EventDecision, dict]:
+        received["event_name"] = event_name
+        received["params"] = params
+        return EventDecision.SUCCESS, params
+
+    unsubscribe = bus.subscribe(inbound_module.QQBOT_INTERACTION_CREATE_EVENT, subscriber)
+    try:
+        payload = {
+            "id": "real-bus-event",
+            "type": 11,
+            "scene": "c2c",
+            "chat_type": 2,
+            "user_openid": "user",
+            "data": {"resolved": {"button_data": "confirm"}},
+        }
+        assert await MessageHandler().convert(
+            "INTERACTION_CREATE", payload, "qq", features
+        ) is None
+        payload["data"]["resolved"]["button_data"] = "changed"
+
+        assert received["event_name"] == inbound_module.QQBOT_INTERACTION_CREATE_EVENT
+        assert received["params"]["button_data"] == "confirm"
+        assert received["params"]["raw_event"]["data"]["resolved"]["button_data"] == "confirm"
+    finally:
+        unsubscribe()
+
+
+async def test_interaction_without_subscribers_is_safe(features) -> None:
+    handler = MessageHandler()
+    assert await handler.convert(
+        "INTERACTION_CREATE",
+        {"id": "event", "type": 13, "data": {}},
+        "qq",
+        features,
+    ) is None
 
 
 async def test_disabled_and_unknown_events_return_none(features) -> None:
