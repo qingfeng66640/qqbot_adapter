@@ -52,7 +52,7 @@ qqbot_adapter/
 | `QQBotService` | 校验跨插件调用参数，暴露主动消息、已知用户、状态和实验性流式能力 |
 | `TokenManager` | 获取、缓存和提前刷新 access_token |
 | `GatewayConnection` | 获取 WSS 地址，完成 Hello/Identify/Resume、心跳、Dispatch、Intents 降级和重连 |
-| `MessageHandler` | 将 QQ Dispatch 事件转换为 `MessageEnvelope`，执行名单门控、附件转换、昵称解析和交互 ACK |
+| `MessageHandler` | 将 QQ 消息 Dispatch 转换为 `MessageEnvelope`，执行名单门控、附件转换和昵称解析，并将 Interaction 发布到 EventBus |
 | `SendHandler` | 将 `MessageEnvelope` 或 Service 请求转换为 QQ REST API，处理文本、Markdown、媒体、被动回复、网络重试和共享流式限流 |
 | `StreamingController` | 管理一个 C2C 流式会话的状态机、来源 ID、replace 前缀、节流、序号、错误和可重试 DONE |
 | `known_users` | 使用框架 `storage_api` 持久化与 Bot 交互过的用户 |
@@ -100,7 +100,7 @@ src/handlers/
 9. 最多等待 30 秒接收 READY；
 10. READY 成功后调用 `plugin.bind_adapter(self)`，Service 才能取得该 Adapter。
 
-共享 HTTP client 被 TokenManager、Gateway、入站附件、交互 ACK、出站消息、流式控制器和分片上传复用，避免每个组件重复创建连接池。每个 `SendHandler` 还持有一个共享 `StreamMessagesRateLimiter`，其创建的所有 Controller 共用该实例，对 `/stream_messages` 实施 50 QPS 保护；普通消息和 `input_notify` 不经过该限流器。
+共享 HTTP client 被 TokenManager、Gateway、入站附件、出站消息、流式控制器和分片上传复用，避免每个组件重复创建连接池。每个 `SendHandler` 还持有一个共享 `StreamMessagesRateLimiter`，其创建的所有 Controller 共用该实例，对 `/stream_messages` 实施 50 QPS 保护；普通消息和 `input_notify` 不经过该限流器。
 
 ## 入站数据流
 
@@ -115,6 +115,19 @@ GatewayConnection._handle_dispatch()
 Gateway 对 READY 和 RESUMED 自行更新连接状态，不把它们作为业务消息交给 Handler。其他 Dispatch 事件经回调包装成包含 `t`、`d`、`s` 的原始字典。
 
 `MessageHandler` 将 QQ openid 写入 `MessageEnvelope` 的用户/群信息，并在 metadata 中保留原始事件 ID、事件类型、目标 openid 和时间戳，供出站被动回复使用。
+
+### Interaction 事件桥接
+
+```text
+INTERACTION_CREATE
+  → MessageHandler 标准化基础字段
+  → EventBus: qqbot_adapter.interaction_create
+  → 扩展插件处理、ACK 或使用 event_id 回复
+```
+
+Interaction 不生成 `MessageEnvelope`，因此不会触发默认 Chatter。事件参数使用固定顶层 key，并通过 `raw_event` 深拷贝保留官方异构 payload。Adapter 不依赖具体消费者，也不执行 fallback ACK；没有订阅者时 EventBus 安全返回，事件处理到此结束。
+
+启用该链路要求 `connection.intents` 包含 `INTERACTION (1 << 26)`；同时接收群聊/C2C 消息时可配置组合值 `100663296`。
 
 ## 出站数据流
 

@@ -22,7 +22,7 @@ QQ WebSocket Dispatch
 - `C2C_MESSAGE_CREATE`：C2C 私聊消息；
 - `GROUP_AT_MESSAGE_CREATE`：群聊 @机器人消息；
 - `GROUP_MESSAGE_CREATE`：普通群消息，是否放行由群聊门控配置决定；
-- `INTERACTION_CREATE`：发送基础 ACK，不生成 `MessageEnvelope`；
+- `INTERACTION_CREATE`：发布 `qqbot_adapter.interaction_create` EventBus 事件，不生成 `MessageEnvelope`，也不由 Adapter 自动 ACK；
 - 好友添加、机器人进群等系统事件只记录日志。
 
 ### 出站
@@ -43,6 +43,38 @@ Core 回复通过 `MessageEnvelope` 中的目标信息和 QQ metadata 选择 C2C
 | 群聊 | `author.member_openid` | `group_openid` | `from_user(member_openid, platform="qq")` + `from_group(group_openid, platform="qq")` |
 
 QQ 官方机器人不会返回真实 QQ 号。`user_openid`、`member_openid` 和 `group_openid` 都是当前 Bot 视角下的标识，不能假设能在不同 Bot 之间复用。
+
+## Interaction 事件出口
+
+要接收 `INTERACTION_CREATE`，`connection.intents` 必须包含 `INTERACTION (1 << 26)`。与默认的 `GROUP_AND_C2C_EVENT (1 << 25)` 同时启用时，组合值为 `100663296`。Adapter 不会静默修改该配置。
+
+收到有效事件后，Adapter 同步发布：
+
+```text
+qqbot_adapter.interaction_create
+```
+
+事件参数的顶层 key 固定为：
+
+```python
+{
+    "event_id": str,
+    "interaction_id": str,
+    "interaction_type": int | None,
+    "scene": str,
+    "chat_type": int | None,
+    "target_type": "user" | "group" | "guild" | "",
+    "target_id": str,
+    "operator_openid": str,
+    "button_id": str,
+    "button_data": str,
+    "raw_event": dict,
+}
+```
+
+`event_id` 与 `interaction_id` 都来自 QQ 事件顶层 `id`：前者用于事件被动回复，后者用于 `/interactions/{id}` ACK。`raw_event` 是原始事件数据的深拷贝，用于保留不同 Interaction 类型下异构的 `data.resolved` 字段。EventBus 订阅者返回参数时必须保持顶层 key 集合不变。
+
+Adapter 不负责 ACK、callback 路由或业务幂等。订阅者应仅对官方要求的 Interaction 类型执行 ACK，并在回复消息或启动流式回复时传 `event_id`，不能把该 ID 作为 `msg_id`。没有订阅者时事件不会进入普通聊天链，也不会得到自动 ACK。
 
 Adapter 的平台标识为 `qq`。若旧版本曾使用 `qqbot`，切换后框架会生成不同的会话 `stream_id`，既有会话历史不会自动迁移。多个 QQ Adapter 同时接入时，建议结合 `stream_adapter_affinity` 固定回复 Adapter。
 
