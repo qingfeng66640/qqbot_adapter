@@ -152,19 +152,43 @@ async def test_proactive_text_and_image(token_provider, monkeypatch: pytest.Monk
 
 
 async def test_send_stream_paths(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
-    handler = make_handler(token_provider, markdown_support=False)
-    assert await handler.send_stream("hello", "u", "event", "msg") is None
-
-    controller = MagicMock()
-    controller.send_input_notify = AsyncMock()
+    handler = make_handler(
+        token_provider,
+        markdown_support=False,
+        streaming_content_type="text",
+    )
+    controller = MagicMock(last_error=None)
+    controller.send_input_notify = AsyncMock(return_value=None)
     controller.start = AsyncMock(return_value=True)
     controller_cls = MagicMock(return_value=controller)
     monkeypatch.setattr(outbound_module, "StreamingController", controller_cls)
-    handler._markdown_support = True
-    assert await handler.send_stream("hello", "u", "event", "msg") is controller
+
+    result = await handler.send_stream("hello", "u", "", "msg")
+    assert result == {"success": True, "controller": controller, "error": None}
     controller.send_input_notify.assert_awaited_once()
     controller.start.assert_awaited_once_with("hello")
+    assert controller_cls.call_args.kwargs["content_type"] == "text"
+    assert controller_cls.call_args.kwargs["rate_limiter"] is handler._stream_rate_limiter
     assert controller_cls.call_args.kwargs["seq_provider"].__self__ is handler
+
+    controller.start = AsyncMock(return_value=False)
+    controller.last_error = {"code": "missing_stream_msg_id"}
+    result = await handler.send_stream("hello", "u", "event", "")
+    assert result == {
+        "success": False,
+        "controller": None,
+        "error": {"code": "missing_stream_msg_id"},
+    }
+
+
+async def test_send_stream_rejects_double_reference(token_provider) -> None:
+    handler = make_handler(token_provider)
+    result = await handler.send_stream("hello", "u", "event", "msg")
+    assert result == {
+        "success": False,
+        "controller": None,
+        "error": "event_id 和 msg_id 不能同时提供",
+    }
 
 
 async def test_chunked_upload_delegation(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:

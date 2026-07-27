@@ -71,21 +71,64 @@ async def test_proactive_delegates_to_handler() -> None:
     assert await service.send_proactive_image("user", "u", "base64") == {"success": True, "message_id": "i"}
 
 
-async def test_streaming_validation_and_success() -> None:
+async def test_streaming_validation_and_source_contract() -> None:
     service = make_service(streaming=False)
     assert (await service.start_streaming("", "text"))["error"] == "user_openid 不能为空"
     assert (await service.start_streaming("u", " "))["error"] == "initial_text 不能为空"
+    assert (await service.start_streaming("u", "text", event_id=1))["error"] == "event_id 必须为字符串"  # type: ignore[arg-type]
+    assert (await service.start_streaming("u", "text", msg_id=1))["error"] == "msg_id 必须为字符串"  # type: ignore[arg-type]
+    assert (
+        await service.start_streaming("u", "text", event_id="event", msg_id="msg")
+    )["error"] == "event_id 和 msg_id 不能同时提供"
     assert (await service.start_streaming("u", "text"))["error"] == "流式消息功能未启用"
 
     controller = object()
-    handler = SimpleNamespace(send_stream=AsyncMock(return_value=controller))
+    handler = SimpleNamespace(
+        send_stream=AsyncMock(
+            return_value={"success": True, "controller": controller, "error": None}
+        )
+    )
+    service = make_service(adapter=SimpleNamespace(send_handler=handler), streaming=True)
+
+    for kwargs, expected in (
+        ({"msg_id": " msg "}, {"event_id": "", "msg_id": "msg"}),
+        ({"event_id": " event "}, {"event_id": "event", "msg_id": ""}),
+        ({}, {"event_id": "", "msg_id": ""}),
+    ):
+        result = await service.start_streaming(" user ", " text ", **kwargs)
+        assert result == {"success": True, "controller": controller, "error": None}
+        handler.send_stream.assert_awaited_with(
+            text=" text ",
+            user_openid="user",
+            **expected,
+        )
+
+
+async def test_streaming_failure_preserves_structured_error() -> None:
+    structured_error = {
+        "operation": "start",
+        "code": "missing_stream_msg_id",
+        "message": "QQ 流式首片响应缺少有效 id",
+        "retryable": True,
+        "status_code": None,
+    }
+    handler = SimpleNamespace(
+        send_stream=AsyncMock(
+            return_value={
+                "success": False,
+                "controller": None,
+                "error": structured_error,
+            }
+        )
+    )
     service = make_service(adapter=SimpleNamespace(send_handler=handler), streaming=True)
     result = await service.start_streaming("u", "text", msg_id="msg")
-    assert result == {"success": True, "controller": controller, "error": None}
-    handler.send_stream.assert_awaited_once_with(text="text", user_openid="u", event_id="msg", msg_id="msg")
+    assert result == {
+        "success": False,
+        "controller": None,
+        "error": structured_error,
+    }
 
-    handler.send_stream = AsyncMock(return_value=None)
-    assert (await service.start_streaming("u", "text"))["error"] == "流式会话启动失败"
     handler.send_stream = AsyncMock(side_effect=RuntimeError("failed"))
     assert (await service.start_streaming("u", "text"))["error"] == "流式会话启动失败"
 

@@ -1,151 +1,351 @@
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 
 from ..src.messaging import streaming as streaming_module
-from ..src.messaging.streaming import StreamingController
+from ..src.messaging.streaming import (
+    STATE_DONE,
+    STATE_FINALIZING,
+    STATE_NEW,
+    STATE_STREAMING,
+    StreamMessagesRateLimiter,
+    StreamingController,
+)
 
 
-def make_controller(*, seq_provider=None, throttle_ms: int = 500) -> StreamingController:
+class NoWaitLimiter:
+    def __init__(self) -> None:
+        self.acquire = AsyncMock()
+
+
+def make_response(data: dict | None = None, *, status_code: int = 200) -> MagicMock:
+    response = MagicMock(status_code=status_code, content=b"{}")
+    response.raise_for_status.return_value = None
+    response.json.return_value = data or {}
+    return response
+
+
+def make_controller(
+    *,
+    event_id: str = "",
+    msg_id: str = "msg",
+    seq_provider=None,
+    throttle_ms: int = 500,
+    content_type: str = "markdown",
+) -> StreamingController:
     return StreamingController(
         token_provider=AsyncMock(return_value="token"),
         base_url="https://api.test",
         user_openid="user",
-        event_id="event",
-        msg_id="msg",
+        event_id=event_id,
+        msg_id=msg_id,
         http_client=MagicMock(),
         seq_provider=seq_provider,
         throttle_ms=throttle_ms,
+        content_type=content_type,
+        rate_limiter=NoWaitLimiter(),
     )
 
 
-async def test_input_notify_returns_ref_idx() -> None:
-    controller = make_controller()
-    response = MagicMock(content=b"{}")
-    response.raise_for_status.return_value = None
-    response.json.return_value = {"ext_info": {"ref_idx": "ref"}}
-    controller._http_client.post = AsyncMock(return_value=response)
+def test_constructor_rejects_invalid_reference_and_content_type() -> None:
+    with pytest.raises(ValueError, match="不能同时提供"):
+        make_controller(event_id="event", msg_id="msg")
+    with pytest.raises(ValueError, match="content_type"):
+        make_controller(content_type="html")
+
+
+@pytest.mark.parametrize(
+    ("event_id", "msg_id", "expected"),
+    [
+        ("", "msg", {"msg_id": "msg"}),
+        ("event", "", {"event_id": "event"}),
+        ("", "", {}),
+    ],
+)
+async def test_input_notify_uses_single_reference(
+    event_id: str,
+    msg_id: str,
+    expected: dict[str, str],
+) -> None:
+    controller = make_controller(event_id=event_id, msg_id=msg_id)
+    controller._http_client.post = AsyncMock(
+        return_value=make_response({"ext_info": {"ref_idx": "ref"}})
+    )
 
     assert await controller.send_input_notify() == "ref"
     body = controller._http_client.post.await_args.kwargs["json"]
-    assert body["msg_type"] == 6
-    assert body["msg_id"] == "msg"
+    assert body == {
+        "msg_type": 6,
+        "input_notify": {"input_type": 1, "input_second": 60},
+        "msg_seq": 1,
+        **expected,
+    }
+    assert controller.input_notify_sent is True
+    assert controller.input_notify_ref_idx == "ref"
+    assert controller.input_notify_error is None
+    controller._rate_limiter.acquire.assert_not_awaited()
 
 
-async def test_start_rejects_blank_and_initializes_state(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_input_notify_failure_is_non_fatal_and_observable() -> None:
+    controller = make_controller()
+    controller._http_client.post = AsyncMock(
+        side_effect=httpx.ConnectError("down")
+    )
+
+    assert await controller.send_input_notify() is None
+    assert controller.input_notify_sent is False
+    assert controller.input_notify_ref_idx is None
+    assert controller.input_notify_error == {
+        "operation": "input_notify",
+        "code": "network_error",
+        "message": "QQ 流式请求发生网络错误",
+        "retryable": True,
+        "status_code": None,
+    }
+
+
+async def test_start_validates_content_and_response_id() -> None:
     controller = make_controller(seq_provider=lambda: 7)
     controller._http_client.post = AsyncMock()
     assert await controller.start("   ") is False
+    assert controller.last_error["code"] == "invalid_content"
     controller._http_client.post.assert_not_awaited()
 
-    response = MagicMock(content=b"{}")
-    response.raise_for_status.return_value = None
-    response.json.return_value = {"id": "stream-id"}
-    controller._http_client.post = AsyncMock(return_value=response)
-    monkeypatch.setattr(streaming_module.time, "time", lambda: 100.0)
-
-    assert await controller.start("hello") is True
-    body = controller._http_client.post.await_args.kwargs["json"]
-    assert body == {
-        "input_mode": "replace",
-        "input_state": 1,
-        "content_type": "markdown",
-        "content_raw": "hello",
-        "event_id": "event",
-        "msg_id": "msg",
-        "msg_seq": 7,
-        "index": 0,
-    }
-    assert controller._stream_msg_id == "stream-id"
-    assert controller.sent_chunks == 1
-    assert controller._stream_index == 1
+    for response_data in ({}, {"id": ""}, {"id": 123}):
+        controller._http_client.post = AsyncMock(
+            return_value=make_response(response_data)
+        )
+        assert await controller.start("hello") is False
+        assert controller.state == STATE_NEW
+        assert controller.last_error["code"] == "missing_stream_msg_id"
+        assert controller.sent_chunks == 0
 
 
-async def test_update_and_end_reuse_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
-    controller = make_controller(seq_provider=lambda: 9)
-    responses = []
-
-    def response() -> MagicMock:
-        result = MagicMock(content=b"{}")
-        result.raise_for_status.return_value = None
-        result.json.return_value = {"id": "stream-id"}
-        responses.append(result)
-        return result
-
-    controller._http_client.post = AsyncMock(side_effect=[response(), response(), response()])
-    times = iter([100.0, 101.0, 102.0])
-    monkeypatch.setattr(streaming_module.time, "time", lambda: next(times))
+async def test_three_chunks_follow_official_protocol() -> None:
+    controller = make_controller(seq_provider=lambda: 9, content_type="text")
+    controller._http_client.post = AsyncMock(
+        side_effect=[
+            make_response({"id": "stream-id"}),
+            make_response(),
+            make_response(),
+        ]
+    )
 
     assert await controller.start("a") is True
-    await controller.update("ab")
-    await controller.end("abc")
+    controller._last_flush_time = streaming_module.time.monotonic() - 1.0
+    assert await controller.update("ab") is True
+    assert await controller.end("abc") is True
 
     bodies = [call.kwargs["json"] for call in controller._http_client.post.await_args_list]
-    assert [body["msg_seq"] for body in bodies] == [9, 9, 9]
-    assert bodies[1]["content_raw"] == "ab"
-    assert bodies[1]["index"] == 1
-    assert bodies[2]["content_raw"] == "abc"
-    assert bodies[2]["input_state"] == 10
+    assert bodies == [
+        {
+            "input_mode": "replace",
+            "input_state": 1,
+            "content_type": "text",
+            "content_raw": "a",
+            "msg_seq": 9,
+            "index": 0,
+            "msg_id": "msg",
+        },
+        {
+            "input_mode": "replace",
+            "input_state": 1,
+            "content_type": "text",
+            "content_raw": "ab",
+            "msg_seq": 9,
+            "index": 1,
+            "stream_msg_id": "stream-id",
+            "msg_id": "msg",
+        },
+        {
+            "input_mode": "replace",
+            "input_state": 10,
+            "content_type": "text",
+            "content_raw": "abc",
+            "msg_seq": 9,
+            "index": 2,
+            "stream_msg_id": "stream-id",
+            "msg_id": "msg",
+        },
+    ]
+    assert controller.state == STATE_DONE
     assert controller.is_done is True
     assert controller.sent_chunks == 3
+    assert controller._rate_limiter.acquire.await_count == 3
 
 
-async def test_throttled_updates_schedule_once(monkeypatch: pytest.MonkeyPatch, fake_task_manager) -> None:
+async def test_replace_rejects_shortening_or_rewriting_prefix() -> None:
+    controller = make_controller()
+    controller._http_client.post = AsyncMock(
+        return_value=make_response({"id": "stream"})
+    )
+    assert await controller.start("hello") is True
+
+    for invalid in ("hell", "Hello world"):
+        assert await controller.update(invalid) is False
+        assert controller.last_error["code"] == "prefix_violation"
+    assert controller._http_client.post.await_count == 1
+
+    assert await controller.end("changed") is False
+    assert controller.state == STATE_STREAMING
+    assert controller._http_client.post.await_count == 1
+
+
+async def test_throttled_updates_keep_latest_text(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_task_manager,
+) -> None:
     controller = make_controller(throttle_ms=500)
-    controller._stream_msg_id = "stream"
+    controller._state = STATE_STREAMING
+    controller._last_full_text = "a"
     controller._last_flush_time = 100.0
-    monkeypatch.setattr(streaming_module.time, "time", lambda: 100.1)
+    monkeypatch.setattr(streaming_module.time, "monotonic", lambda: 100.1)
     monkeypatch.setattr(streaming_module, "get_task_manager", lambda: fake_task_manager)
 
-    await controller.update("a")
-    await controller.update("ab")
+    assert await controller.update("ab") is True
+    assert await controller.update("abc") is True
     assert len(fake_task_manager.created) == 1
-    assert controller._pending_text == "ab"
+    assert controller._pending_text == "abc"
 
 
-async def test_end_without_started_stream_marks_done() -> None:
-    controller = make_controller()
-    await controller.end("final")
-    assert controller.is_done is True
-    controller._http_client.post.assert_not_called()
+async def test_concurrent_updates_do_not_bypass_session_throttle(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_task_manager,
+) -> None:
+    controller = make_controller(throttle_ms=300)
+    controller._state = STATE_STREAMING
+    controller._stream_msg_id = "stream"
+    controller._last_full_text = "a"
+    controller._last_flush_time = streaming_module.time.monotonic() - 1.0
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    sent_texts: list[str] = []
+
+    async def post_stream(body: dict, _operation: str) -> dict:
+        sent_texts.append(body["content_raw"])
+        first_started.set()
+        await release_first.wait()
+        return {}
+
+    controller._post_stream = post_stream  # type: ignore[method-assign]
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: fake_task_manager)
+
+    first_update = asyncio.create_task(controller.update("ab"))
+    await first_started.wait()
+    assert await controller.update("abc") is True
+    assert sent_texts == ["ab"]
+
+    release_first.set()
+    assert await first_update is True
+    assert controller._pending_text == "abc"
+    assert len(fake_task_manager.created) == 1
+    assert controller._flush_pending is True
 
 
-async def test_end_cancels_pending_delayed_flush(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_flush_completion_reschedules_text_arriving_at_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_task_manager,
+) -> None:
+    controller = make_controller(throttle_ms=300)
+    controller._state = STATE_STREAMING
+    controller._flush_pending = True
+    controller._pending_text = "new text"
+    controller._last_flush_time = streaming_module.time.monotonic()
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: fake_task_manager)
+
+    await controller._finish_flush_cycle(True)
+
+    assert len(fake_task_manager.created) == 1
+    assert controller._flush_pending is True
+    assert controller._delayed_flush_task is fake_task_manager.task_infos[0]
+
+
+async def test_end_without_text_uses_pending_and_cancels_delayed_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from .conftest import FakeTaskManager
 
     task_manager = FakeTaskManager(run_tasks=True)
     controller = make_controller(throttle_ms=300)
+    controller._state = STATE_STREAMING
     controller._stream_msg_id = "stream"
     controller._stream_msg_seq = 1
-    controller._last_flush_time = streaming_module.time.time()
-    response = MagicMock(content=b"{}")
-    response.raise_for_status.return_value = None
-    controller._http_client.post = AsyncMock(return_value=response)
+    controller._last_full_text = "a"
+    controller._last_flush_time = streaming_module.time.monotonic()
+    controller._http_client.post = AsyncMock(return_value=make_response())
     monkeypatch.setattr(streaming_module, "get_task_manager", lambda: task_manager)
 
-    await controller.update("pending")
-    delayed_task = controller._delayed_flush_task.task
-    assert delayed_task is not None and not delayed_task.done()
+    assert await controller.update("ab") is True
+    delayed_info = controller._delayed_flush_task
+    assert delayed_info is not None and delayed_info.task is not None
 
-    await controller.end("final")
-    assert delayed_task.cancelled()
+    assert await controller.end() is True
+    assert delayed_info.task.cancelled()
     assert controller._delayed_flush_task is None
-    assert controller.is_done is True
+    body = controller._http_client.post.await_args.kwargs["json"]
+    assert body["input_state"] == 10
+    assert body["content_raw"] == "ab"
+    assert controller.state == STATE_DONE
+
+
+async def test_end_before_start_fails_without_request() -> None:
+    controller = make_controller()
+    controller._http_client.post = AsyncMock()
+
+    assert await controller.end("final") is False
+    assert controller.state == STATE_NEW
+    assert controller.last_error["code"] == "not_started"
+    controller._http_client.post.assert_not_awaited()
+
+
+async def test_done_failure_is_retryable_with_same_body() -> None:
+    controller = make_controller()
+    controller._state = STATE_STREAMING
+    controller._stream_msg_id = "stream"
+    controller._stream_msg_seq = 3
+    controller._stream_index = 2
+    controller._last_full_text = "a"
+    controller._http_client.post = AsyncMock(
+        side_effect=[httpx.ConnectError("down"), make_response()]
+    )
+
+    assert await controller.end("ab") is False
+    assert controller.state == STATE_FINALIZING
+    assert controller.is_done is False
+    assert controller.last_error["operation"] == "end"
+    first_body = controller._http_client.post.await_args_list[0].kwargs["json"]
+
+    assert await controller.end("abc") is False
+    assert controller.last_error["code"] == "final_content_locked"
     assert controller._http_client.post.await_count == 1
 
+    assert await controller.end() is True
+    second_body = controller._http_client.post.await_args_list[1].kwargs["json"]
+    assert second_body == first_body
+    assert controller.state == STATE_DONE
+    assert controller.last_error is None
+    assert await controller.end() is True
+    assert controller._http_client.post.await_count == 2
 
-async def test_final_failure_still_marks_done() -> None:
+
+async def test_business_error_is_classified() -> None:
     controller = make_controller()
-    controller._stream_msg_id = "stream"
-    controller._stream_msg_seq = 1
-    controller._pending_text = "final"
-    controller._http_client.post = AsyncMock(side_effect=httpx.ConnectError("down"))
+    controller._http_client.post = AsyncMock(
+        return_value=make_response({"code": 50001, "message": "busy"})
+    )
 
-    await controller._flush(final=True)
-    assert controller.is_done is True
+    assert await controller.start("hello") is False
+    assert controller.last_error == {
+        "operation": "start",
+        "code": "business_error",
+        "message": "QQ 流式接口返回业务错误 50001",
+        "retryable": True,
+        "status_code": 200,
+    }
 
 
 def test_sequence_provider_and_internal_wrap() -> None:
@@ -154,3 +354,45 @@ def test_sequence_provider_and_internal_wrap() -> None:
     internal = make_controller()
     internal._seq_counter = 65535
     assert internal._get_next_seq() == 0
+
+
+async def test_rate_limiter_paces_shared_grants() -> None:
+    now = 0.0
+    delays: list[float] = []
+
+    def clock() -> float:
+        return now
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        delays.append(delay)
+        now += delay
+
+    limiter = StreamMessagesRateLimiter(max_qps=50, clock=clock, sleep=sleep)
+    await limiter.acquire()
+    await limiter.acquire()
+    await limiter.acquire()
+
+    assert delays == pytest.approx([0.02, 0.02])
+    assert list(limiter._grants) == pytest.approx([0.0, 0.02, 0.04])
+
+
+async def test_rate_limiter_wait_is_cancellable() -> None:
+    entered_sleep = asyncio.Event()
+
+    async def sleep(_delay: float) -> None:
+        entered_sleep.set()
+        await asyncio.Event().wait()
+
+    limiter = StreamMessagesRateLimiter(
+        max_qps=50,
+        clock=lambda: 0.0,
+        sleep=sleep,
+    )
+    await limiter.acquire()
+    task = asyncio.create_task(limiter.acquire())
+    await entered_sleep.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(limiter._grants) == 1
