@@ -14,7 +14,7 @@ from mofox_wire import MessageEnvelope
 from src.app.plugin_system.api.log_api import get_logger
 
 from ..messaging.chunked_upload import chunked_upload
-from ..messaging.streaming import StreamingController
+from ..messaging.streaming import StreamMessagesRateLimiter, StreamingController
 from ..ssrf_guard import is_private_url
 
 logger = get_logger("qqbot_adapter.send_handler")
@@ -177,6 +177,7 @@ class SendHandler:
         passive_reply_rate: float = 1.0,
         debug_log_outbound_payload: bool = False,
         streaming_update_interval_ms: int = 500,
+        streaming_content_type: str = "markdown",
     ) -> None:
         self._token_provider = token_provider
         self._http_client = http_client
@@ -194,6 +195,8 @@ class SendHandler:
         self._passive_reply_rate = max(0.0, min(1.0, passive_reply_rate))
         self._debug_log_outbound_payload = debug_log_outbound_payload
         self._streaming_update_interval_ms = max(300, min(3000, streaming_update_interval_ms))
+        self._streaming_content_type = streaming_content_type
+        self._stream_rate_limiter = StreamMessagesRateLimiter()
         self._msg_seq_counter = 0
 
     def _get_next_msg_seq(self) -> int:
@@ -267,50 +270,49 @@ class SendHandler:
         user_openid: str,
         event_id: str,
         msg_id: str,
-    ) -> StreamingController | None:
+    ) -> dict[str, Any]:
         """对 C2C 私聊启用流式发送。
 
-        先发"正在输入"通知，然后创建 StreamingController 并发送首个分片。
-        调用方通过 StreamingController.update() 追加内容，最后调用 end() 终结。
+        先尽力发送“正在输入”通知，再创建流式会话并发送首片。调用方通过
+        ``StreamingController.update()`` 更新完整正文，最后调用 ``end()`` 终结。
 
         Args:
             text: 初始文本内容
             user_openid: 用户 openid
-            event_id: QQ 事件 ID
-            msg_id: 原始消息 ID
+            event_id: 事件 ID，仅用于事件被动回复
+            msg_id: 原始消息 ID，仅用于用户消息被动回复
 
         Returns:
-            StreamingController | None: 流式控制器，失败返回 None
+            包含 success、controller 和结构化 error 的字典。
         """
-        if not self._markdown_support:
-            logger.info(
-                f"Markdown 消息未启用，跳过 C2C 流式发送并降级到普通文本 "
-                f"user={user_openid} msg_id={msg_id} length={len(text)}"
+        try:
+            sc = StreamingController(
+                token_provider=self._token_provider.ensure_token,
+                base_url=self._base_url,
+                user_openid=user_openid,
+                event_id=event_id,
+                msg_id=msg_id,
+                http_client=self._http_client,
+                seq_provider=self._get_next_msg_seq,
+                debug_log_outbound_payload=self._debug_log_outbound_payload,
+                throttle_ms=self._streaming_update_interval_ms,
+                content_type=self._streaming_content_type,
+                rate_limiter=self._stream_rate_limiter,
             )
-            return None
+        except ValueError as exc:
+            return {"success": False, "controller": None, "error": str(exc)}
 
-        sc = StreamingController(
-            token_provider=self._token_provider.ensure_token,
-            base_url=self._base_url,
-            user_openid=user_openid,
-            event_id=event_id,
-            msg_id=msg_id,
-            http_client=self._http_client,
-            seq_provider=self._get_next_msg_seq,
-            debug_log_outbound_payload=self._debug_log_outbound_payload,
-            throttle_ms=self._streaming_update_interval_ms,
-        )
-
-        # 发送"正在输入"通知
         await sc.send_input_notify()
 
-        # 启动流式会话
-        started = await sc.start(text)
-        if not started:
-            logger.warning("流式会话启动失败，降级到普通发送")
-            return None
+        if not await sc.start(text):
+            logger.warning("流式会话启动失败，由调用方决定是否降级为普通发送")
+            return {
+                "success": False,
+                "controller": None,
+                "error": sc.last_error,
+            }
 
-        return sc
+        return {"success": True, "controller": sc, "error": None}
 
     async def _send_message(self, envelope: MessageEnvelope) -> None:
         """核心发送逻辑。

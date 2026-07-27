@@ -1,15 +1,11 @@
-"""QQ Bot 流式消息控制器。
-
-对照 openclaw-qqbot 的 streaming.ts。
-仅支持 C2C（私聊）场景，通过 stream_messages API 实现打字机效果。
-
-实现基本的流式发送：开始 → 更新 → 终结，不支持媒体标签中断/恢复。
-"""
+"""QQ Bot C2C 流式消息控制器与共享限流器。"""
 from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Callable, Awaitable
+from collections import deque
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import httpx
 
@@ -18,27 +14,83 @@ from src.kernel.concurrency import TaskInfo, get_task_manager
 
 logger = get_logger("qqbot_adapter.streaming")
 
-# 流式消息常量
 STREAM_INPUT_MODE_REPLACE = "replace"
 STREAM_INPUT_STATE_GENERATING = 1
 STREAM_INPUT_STATE_DONE = 10
-STREAM_CONTENT_TYPE_MARKDOWN = "markdown"
-
-# 节流间隔（毫秒）
+STREAM_CONTENT_TYPES = {"text", "markdown"}
 STREAM_THROTTLE_MS = 500
-
-# msg_seq 模数：QQ API 要求 msg_seq 在 0~65535 范围内，超出后回绕
+STREAM_MESSAGES_MAX_QPS = 50
+STREAM_MESSAGES_WINDOW_SECONDS = 1.0
+STREAM_MESSAGES_MIN_INTERVAL_SECONDS = 1.0 / STREAM_MESSAGES_MAX_QPS
 MSG_SEQ_MAX = 65536
+
+STATE_NEW = "new"
+STATE_STREAMING = "streaming"
+STATE_FINALIZING = "finalizing"
+STATE_DONE = "done"
+
+StreamingError = dict[str, Any]
+
+
+class _StreamingBusinessError(RuntimeError):
+    """QQ 流式接口返回的业务错误。"""
+
+    def __init__(self, code: str, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+class StreamMessagesRateLimiter:
+    """对一个 Adapter 内的 stream_messages 请求实施 50 QPS 保护。"""
+
+    def __init__(
+        self,
+        *,
+        max_qps: int = STREAM_MESSAGES_MAX_QPS,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._max_qps = max_qps
+        self._min_interval = 1.0 / max_qps
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = asyncio.Lock()
+        self._grants: deque[float] = deque()
+        self._last_grant: float | None = None
+
+    async def acquire(self) -> None:
+        """等待并取得一个发送许可。"""
+        while True:
+            async with self._lock:
+                now = self._clock()
+                cutoff = now - STREAM_MESSAGES_WINDOW_SECONDS
+                while self._grants and self._grants[0] <= cutoff:
+                    self._grants.popleft()
+
+                interval_wait = 0.0
+                if self._last_grant is not None:
+                    interval_wait = max(0.0, self._last_grant + self._min_interval - now)
+
+                window_wait = 0.0
+                if len(self._grants) >= self._max_qps:
+                    window_wait = max(
+                        0.0,
+                        self._grants[0] + STREAM_MESSAGES_WINDOW_SECONDS - now,
+                    )
+
+                delay = max(interval_wait, window_wait)
+                if delay <= 0:
+                    granted_at = self._clock()
+                    self._grants.append(granted_at)
+                    self._last_grant = granted_at
+                    return
+
+            await self._sleep(delay)
 
 
 class StreamingController:
-    """QQ Bot C2C 流式消息控制器。
-
-    管理一个流式消息会话的生命周期：
-    1. idle → streaming: 首次文本到达，调用 stream_messages API
-    2. streaming: 定期发送增量更新
-    3. completed: 发送 DONE 终结分片
-    """
+    """管理一个 QQ Bot C2C 流式消息会话。"""
 
     def __init__(
         self,
@@ -51,7 +103,16 @@ class StreamingController:
         seq_provider: Callable[[], int] | None = None,
         debug_log_outbound_payload: bool = False,
         throttle_ms: int = STREAM_THROTTLE_MS,
+        content_type: str = "markdown",
+        rate_limiter: StreamMessagesRateLimiter | None = None,
     ) -> None:
+        event_id = event_id.strip()
+        msg_id = msg_id.strip()
+        if event_id and msg_id:
+            raise ValueError("event_id 和 msg_id 不能同时提供")
+        if content_type not in STREAM_CONTENT_TYPES:
+            raise ValueError("content_type 必须为 'text' 或 'markdown'")
+
         self._token = token_provider
         self._base_url = base_url
         self._user_openid = user_openid
@@ -60,62 +121,122 @@ class StreamingController:
         self._http_client = http_client
         self._seq_provider = seq_provider
         self._debug_log_outbound_payload = debug_log_outbound_payload
+        self._content_type = content_type
+        self._rate_limiter = rate_limiter or StreamMessagesRateLimiter()
 
-        # 状态
         self._stream_msg_id: str | None = None
         self._stream_msg_seq: int | None = None
-        self._seq_counter: int = 0
-        self._stream_index: int = 0
-        self._last_full_text: str = ""
-        self._sent_length: int = 0
-        self._is_done: bool = False
-        self._throttle_ms: int = max(300, min(3000, throttle_ms))
-        self._last_flush_time: float = 0
-
-        # 并发控制
-        self._flush_lock = asyncio.Lock()
+        self._seq_counter = 0
+        self._stream_index = 0
+        self._last_full_text = ""
         self._pending_text: str | None = None
-        # 标记是否已有 delayed_flush 在等待，避免节流窗口内多次 update 重复创建任务
-        self._flush_pending: bool = False
+        self._final_text: str | None = None
+        self._state = STATE_NEW
+        self._throttle_ms = max(300, min(3000, throttle_ms))
+        self._last_flush_time = 0.0
+
+        self._state_lock = asyncio.Lock()
+        self._send_lock = asyncio.Lock()
+        self._flush_pending = False
         self._delayed_flush_task: TaskInfo | None = None
 
-        # 统计
-        self.sent_chunks: int = 0
+        self.sent_chunks = 0
+        self.last_error: StreamingError | None = None
+        self.input_notify_sent = False
+        self.input_notify_ref_idx: str | None = None
+        self.input_notify_error: StreamingError | None = None
 
     @property
     def is_done(self) -> bool:
-        return self._is_done
+        return self._state == STATE_DONE
+
+    @property
+    def state(self) -> str:
+        return self._state
 
     def _get_next_seq(self) -> int:
-        """获取下一个消息序号 (0~65535)。
-
-        使用单调递增计数器，避免 hash() 受 PYTHONHASHSEED 影响产生重复值。
-        """
         if self._seq_provider is not None:
             return self._seq_provider()
         self._seq_counter = (self._seq_counter + 1) % MSG_SEQ_MAX
         return self._seq_counter
 
     def _get_stream_msg_seq(self) -> int:
-        """获取当前流式会话共享的消息序号。"""
         if self._stream_msg_seq is None:
             self._stream_msg_seq = self._get_next_seq()
         return self._stream_msg_seq
 
-    async def send_input_notify(self) -> str | None:
-        """发送"正在输入"状态通知（仅 C2C 有效）。
+    def _reply_reference_fields(self) -> dict[str, str]:
+        if self._msg_id:
+            return {"msg_id": self._msg_id}
+        if self._event_id:
+            return {"event_id": self._event_id}
+        return {}
 
-        Returns:
-            ref_idx 或 None
-        """
+    @staticmethod
+    def _error(
+        operation: str,
+        code: str,
+        message: str,
+        *,
+        retryable: bool,
+        status_code: int | None = None,
+    ) -> StreamingError:
+        return {
+            "operation": operation,
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+            "status_code": status_code,
+        }
+
+    @staticmethod
+    def _response_business_error(data: Any) -> tuple[str, str] | None:
+        if not isinstance(data, dict):
+            return None
+        code = data.get("code", data.get("err_code"))
+        if code in (None, 0, "0", ""):
+            return None
+        return str(code), str(data.get("message", "QQ API 返回业务错误"))
+
+    def _record_exception(self, operation: str, exc: Exception) -> StreamingError:
+        status_code = None
+        code = "network_error"
+        message = "QQ 流式请求发生网络错误"
+        retryable = True
+        if isinstance(exc, _StreamingBusinessError):
+            return self._error(
+                operation,
+                "business_error",
+                f"QQ 流式接口返回业务错误 {exc.code}",
+                retryable=exc.code in {"50001", "50002"},
+                status_code=exc.status_code,
+            )
+        if isinstance(exc, httpx.HTTPStatusError):
+            status_code = exc.response.status_code
+            code = "http_error"
+            message = f"QQ 流式请求返回 HTTP {status_code}"
+            retryable = status_code >= 500 or status_code == 429
+        return self._error(
+            operation,
+            code,
+            message,
+            retryable=retryable,
+            status_code=status_code,
+        )
+
+    async def send_input_notify(self) -> str | None:
+        """尽力发送输入状态，失败不阻止流式会话启动。"""
+        self.input_notify_sent = False
+        self.input_notify_ref_idx = None
+        self.input_notify_error = None
         try:
             token = await self._token()
             url = f"{self._base_url}/v2/users/{self._user_openid}/messages"
-            body = {
+            body: dict[str, Any] = {
                 "msg_type": 6,
                 "input_notify": {"input_type": 1, "input_second": 60},
                 "msg_seq": self._get_next_seq(),
-                "msg_id": self._msg_id,
+                **self._reply_reference_fields(),
             }
             headers = {
                 "Authorization": f"QQBot {token}",
@@ -123,231 +244,308 @@ class StreamingController:
             }
             if self._debug_log_outbound_payload:
                 logger.debug(f"流式 input_notify 请求体: url={url} body={body}")
-            resp = await self._http_client.post(url, headers=headers, json=body, timeout=10.0)
-            resp.raise_for_status()
-            data = resp.json() if resp.content else {}
-            ref_idx = (data.get("ext_info") or {}).get("ref_idx")
-            logger.debug(
-                f"流式 input_notify 已发送: user={self._user_openid} "
-                f"msg_type=6 msg_seq={body.get('msg_seq', '')} ref_idx={ref_idx}"
+            response = await self._http_client.post(
+                url, headers=headers, json=body, timeout=10.0
             )
-            return ref_idx
-        except Exception:
-            logger.debug(f"流式 input_notify 发送失败: user={self._user_openid}", exc_info=True)
+            data = response.json() if response.content else {}
+            business_error = self._response_business_error(data)
+            if business_error:
+                code, _ = business_error
+                self.input_notify_error = self._error(
+                    "input_notify",
+                    "business_error",
+                    f"QQ 输入状态返回业务错误 {code}",
+                    retryable=code in {"50001", "50002"},
+                    status_code=response.status_code,
+                )
+                return None
+            response.raise_for_status()
+            ext_info = data.get("ext_info") if isinstance(data, dict) else None
+            ref_idx = ext_info.get("ref_idx") if isinstance(ext_info, dict) else None
+            self.input_notify_sent = True
+            self.input_notify_ref_idx = ref_idx if isinstance(ref_idx, str) else None
+            return self.input_notify_ref_idx
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.input_notify_error = self._record_exception("input_notify", exc)
+            logger.debug(
+                f"流式 input_notify 发送失败: user={self._user_openid}",
+                exc_info=True,
+            )
             return None
 
+    async def _post_stream(self, body: dict[str, Any], operation: str) -> dict[str, Any]:
+        await self._rate_limiter.acquire()
+        token = await self._token()
+        url = f"{self._base_url}/v2/users/{self._user_openid}/stream_messages"
+        headers = {
+            "Authorization": f"QQBot {token}",
+            "Content-Type": "application/json",
+        }
+        if self._debug_log_outbound_payload:
+            logger.debug(f"流式 {operation} 请求体: url={url} body={body}")
+        response = await self._http_client.post(
+            url, headers=headers, json=body, timeout=30.0
+        )
+        data = response.json() if response.content else {}
+        business_error = self._response_business_error(data)
+        if business_error:
+            code, message = business_error
+            raise _StreamingBusinessError(code, message, response.status_code)
+        response.raise_for_status()
+        return data if isinstance(data, dict) else {}
+
     async def start(self, text: str) -> bool:
-        """启动流式会话，发送首个分片。
-
-        Args:
-            text: 当前完整文本
-
-        Returns:
-            True 表示流式会话已成功启动
-        """
-        if self._stream_msg_id or self._is_done:
-            return True
-
+        """发送首片并启动流式会话。"""
         clean_text = text or ""
         if not clean_text.strip():
+            self.last_error = self._error(
+                "start", "invalid_content", "初始文本不能为空", retryable=False
+            )
             return False
 
-        try:
-            token = await self._token()
-            url = f"{self._base_url}/v2/users/{self._user_openid}/stream_messages"
-            body = {
+        async with self._send_lock:
+            if self._state == STATE_DONE:
+                return True
+            if self._state != STATE_NEW:
+                return self._state == STATE_STREAMING
+            body: dict[str, Any] = {
                 "input_mode": STREAM_INPUT_MODE_REPLACE,
                 "input_state": STREAM_INPUT_STATE_GENERATING,
-                "content_type": STREAM_CONTENT_TYPE_MARKDOWN,
+                "content_type": self._content_type,
                 "content_raw": clean_text,
-                "event_id": self._event_id,
-                "msg_id": self._msg_id,
                 "msg_seq": self._get_stream_msg_seq(),
                 "index": 0,
+                **self._reply_reference_fields(),
             }
-            headers = {
-                "Authorization": f"QQBot {token}",
-                "Content-Type": "application/json",
-            }
-            if self._debug_log_outbound_payload:
-                logger.debug(f"流式 start 请求体: url={url} body={body}")
-            resp = await self._http_client.post(url, headers=headers, json=body, timeout=30.0)
-            resp.raise_for_status()
-            data = resp.json() if resp.content else {}
+            try:
+                data = await self._post_stream(body, "start")
+                stream_msg_id = data.get("id")
+                if not isinstance(stream_msg_id, str) or not stream_msg_id.strip():
+                    self.last_error = self._error(
+                        "start",
+                        "missing_stream_msg_id",
+                        "QQ 流式首片响应缺少有效 id",
+                        retryable=True,
+                    )
+                    return False
+                self._stream_msg_id = stream_msg_id
+                self._last_full_text = clean_text
+                self._stream_index = 1
+                self.sent_chunks = 1
+                self._last_flush_time = time.monotonic()
+                self._state = STATE_STREAMING
+                self.last_error = None
+                logger.info(
+                    f"流式会话已启动: user={self._user_openid} "
+                    f"stream_msg_id={stream_msg_id} content_type={self._content_type} "
+                    f"msg_seq={body['msg_seq']} index=0 length={len(clean_text)} "
+                    f"update_interval_ms={self._throttle_ms}"
+                )
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error = self._record_exception("start", exc)
+                logger.warning(
+                    f"流式会话启动失败: user={self._user_openid}",
+                    exc_info=True,
+                )
+                return False
 
-            self._stream_msg_id = data.get("id", "") or body.get("stream_msg_id", "")
-            self._last_full_text = clean_text
-            self._sent_length = len(clean_text)
-            self._stream_index = 1
-            self.sent_chunks = 1
-            self._last_flush_time = time.time()
-            logger.info(
-                f'流式会话已启动: user={self._user_openid} stream_msg_id={self._stream_msg_id} '
-                f"content_type={STREAM_CONTENT_TYPE_MARKDOWN} msg_seq={body.get('msg_seq', '')} "
-                f'index=0 length={len(clean_text)} update_interval_ms={self._throttle_ms}'
-            )
+    def _validate_prefix(self, text: str, operation: str) -> bool:
+        if text.startswith(self._last_full_text):
             return True
+        self.last_error = self._error(
+            operation,
+            "prefix_violation",
+            "replace 模式不能修改已成功下发的内容前缀",
+            retryable=False,
+        )
+        return False
 
-        except Exception as e:
-            error_detail = ""
-            if isinstance(e, httpx.HTTPStatusError):
-                try:
-                    error_detail = f" status={e.response.status_code} body={e.response.text[:300]}"
-                except Exception:
-                    error_detail = f" status={e.response.status_code}"
-            logger.warning(f'流式会话启动失败: user={self._user_openid}{error_detail}', exc_info=True)
-            return False
+    async def update(self, text: str) -> bool:
+        """接受最新完整文本；立即发送时返回实际结果，排队时返回 True。"""
+        async with self._state_lock:
+            if self._state != STATE_STREAMING:
+                self.last_error = self._error(
+                    "update", "closed", "流式会话不接受更新", retryable=False
+                )
+                return False
+            if not self._validate_prefix(text, "update"):
+                return False
+            self._pending_text = text
+            if self._flush_pending:
+                return True
 
-    async def update(self, text: str) -> None:
-        """更新流式消息内容（节流发送）。
+            self._flush_pending = True
+            elapsed_ms = (time.monotonic() - self._last_flush_time) * 1000
+            delay_ms = max(0.0, self._throttle_ms - elapsed_ms)
+            if delay_ms > 0:
+                self._delayed_flush_task = get_task_manager().create_task(
+                    self._delayed_flush(delay_ms),
+                    name="qqbot_stream_flush",
+                )
+                return True
 
-        Args:
-            text: 最新的完整文本
-        """
-        if self._is_done:
-            return
+        succeeded = await self._flush_update()
+        await self._finish_flush_cycle(succeeded)
+        return succeeded
 
-        self._pending_text = text
+    async def _delayed_flush(self, delay_ms: float) -> None:
+        succeeded = False
+        try:
+            await asyncio.sleep(delay_ms / 1000)
+            succeeded = await self._flush_update()
+        finally:
+            await self._finish_flush_cycle(succeeded)
 
-        now = time.time()
-        elapsed = (now - self._last_flush_time) * 1000
-
-        if elapsed >= self._throttle_ms:
-            await self._flush()
-        else:
-            # 在节流窗口内，启动延迟 flush（纳入 task_manager 统一管理）
-            # 单一 pending flush 标志：避免多次 update 触发多个 delayed_flush 竞跑
-            if not self._flush_pending:
+    async def _finish_flush_cycle(self, succeeded: bool) -> None:
+        """释放当前 flush 所有权，并为发送期间到达的新正文安排下一轮。"""
+        async with self._state_lock:
+            self._flush_pending = False
+            self._delayed_flush_task = None
+            if (
+                succeeded
+                and self._state == STATE_STREAMING
+                and self._pending_text is not None
+            ):
+                elapsed_ms = (time.monotonic() - self._last_flush_time) * 1000
+                delay_ms = max(0.0, self._throttle_ms - elapsed_ms)
                 self._flush_pending = True
-                tm = get_task_manager()
-                self._delayed_flush_task = tm.create_task(
-                    self._delayed_flush(self._throttle_ms - elapsed),
+                self._delayed_flush_task = get_task_manager().create_task(
+                    self._delayed_flush(delay_ms),
                     name="qqbot_stream_flush",
                 )
 
-    async def end(self, text: str | None = None) -> None:
-        """终结流式会话。
+    async def _flush_update(self) -> bool:
+        async with self._send_lock:
+            async with self._state_lock:
+                if self._state != STATE_STREAMING:
+                    return False
+                text = self._pending_text
+                if text is None:
+                    return True
+                if not self._validate_prefix(text, "update"):
+                    return False
+                index = self._stream_index
 
-        Args:
-            text: 可选，最终完整文本
-        """
-        if self._is_done:
-            return
+            body: dict[str, Any] = {
+                "input_mode": STREAM_INPUT_MODE_REPLACE,
+                "input_state": STREAM_INPUT_STATE_GENERATING,
+                "content_type": self._content_type,
+                "content_raw": text,
+                "msg_seq": self._get_stream_msg_seq(),
+                "index": index,
+                "stream_msg_id": self._stream_msg_id,
+                **self._reply_reference_fields(),
+            }
+            try:
+                await self._post_stream(body, "update")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error = self._record_exception("update", exc)
+                logger.warning(
+                    f"流式更新失败: user={self._user_openid} index={index}",
+                    exc_info=True,
+                )
+                return False
 
-        if self._delayed_flush_task and not self._delayed_flush_task.is_done():
-            self._delayed_flush_task.cancel()
-            delayed_task = self._delayed_flush_task.task
+            async with self._state_lock:
+                self._last_full_text = text
+                if self._pending_text == text:
+                    self._pending_text = None
+                self._stream_index += 1
+                self.sent_chunks += 1
+                self._last_flush_time = time.monotonic()
+                self.last_error = None
+            return True
+
+    async def end(self, text: str | None = None) -> bool:
+        """发送 DONE；失败时保留状态，允许再次调用重试。"""
+        async with self._state_lock:
+            if self._state == STATE_DONE:
+                return True
+            if self._state == STATE_NEW:
+                self.last_error = self._error(
+                    "end", "not_started", "流式会话尚未启动", retryable=False
+                )
+                return False
+            if self._state == STATE_FINALIZING:
+                candidate = self._final_text or self._last_full_text
+                if text is not None and text != candidate:
+                    self.last_error = self._error(
+                        "end",
+                        "final_content_locked",
+                        "流式终结重试不能修改首次提交的最终正文",
+                        retryable=False,
+                    )
+                    return False
+            else:
+                candidate = text if text is not None else (
+                    self._pending_text if self._pending_text is not None else self._last_full_text
+                )
+            if not self._validate_prefix(candidate, "end"):
+                return False
+            if self._state == STATE_STREAMING:
+                self._state = STATE_FINALIZING
+            self._final_text = candidate
+            delayed_info = self._delayed_flush_task
+
+        if delayed_info and not delayed_info.is_done():
+            delayed_info.cancel()
+            delayed_task = delayed_info.task
             if delayed_task is not None and delayed_task is not asyncio.current_task():
                 try:
                     await delayed_task
                 except asyncio.CancelledError:
                     pass
-        self._delayed_flush_task = None
-        self._flush_pending = False
 
-        if text is not None:
-            self._pending_text = text
-
-        # 等待最后的 flush 完成
-        await self._flush(final=True)
-
-    async def _delayed_flush(self, delay_ms: float) -> None:
-        """延迟 flush。结束时清 _flush_pending，让下一次 update 可重新调度。"""
-        try:
-            await asyncio.sleep(delay_ms / 1000)
-            await self._flush()
-        finally:
-            self._flush_pending = False
+        async with self._state_lock:
             self._delayed_flush_task = None
+            self._flush_pending = False
 
-    async def _flush(self, final: bool = False) -> None:
-        """发送一次流式更新。
-
-        Args:
-            final: 是否是终结分片
-        """
-        async with self._flush_lock:
-            if self._is_done:
-                return
-
-            text = self._pending_text
-            if text is None:
-                return
-
-            # 如果没有活跃的流式会话，先尝试启动
-            if not self._stream_msg_id:
-                if final:
-                    self._is_done = True
-                return
-
-            # replace 模式要求后续 content_raw 保持已下发内容为前缀，只能发送当前完整文本
-            content = text
-            if not content and not final:
-                self._pending_text = None
-                return
-
+        async with self._send_lock:
+            async with self._state_lock:
+                if self._state == STATE_DONE:
+                    return True
+                final_text = self._final_text or self._last_full_text
+                index = self._stream_index
+            body: dict[str, Any] = {
+                "input_mode": STREAM_INPUT_MODE_REPLACE,
+                "input_state": STREAM_INPUT_STATE_DONE,
+                "content_type": self._content_type,
+                "content_raw": final_text,
+                "msg_seq": self._get_stream_msg_seq(),
+                "index": index,
+                "stream_msg_id": self._stream_msg_id,
+                **self._reply_reference_fields(),
+            }
             try:
-                token = await self._token()
-                url = f"{self._base_url}/v2/users/{self._user_openid}/stream_messages"
-                body: dict[str, Any] = {
-                    "input_mode": STREAM_INPUT_MODE_REPLACE,
-                    "input_state": STREAM_INPUT_STATE_DONE if final else STREAM_INPUT_STATE_GENERATING,
-                    "content_type": STREAM_CONTENT_TYPE_MARKDOWN,
-                    "content_raw": content,
-                    "event_id": self._event_id,
-                    "msg_id": self._msg_id,
-                    "msg_seq": self._get_stream_msg_seq(),
-                    "index": self._stream_index,
-                    "stream_msg_id": self._stream_msg_id,
-                }
-                headers = {
-                    "Authorization": f"QQBot {token}",
-                    "Content-Type": "application/json",
-                }
-                if self._debug_log_outbound_payload:
-                    logger.debug(f"流式 {'end' if final else 'flush'} 请求体: url={url} body={body}")
-                resp = await self._http_client.post(url, headers=headers, json=body, timeout=30.0)
-                resp.raise_for_status()
+                await self._post_stream(body, "end")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error = self._record_exception("end", exc)
+                logger.warning(
+                    f"流式终结失败: user={self._user_openid} index={index}",
+                    exc_info=True,
+                )
+                return False
 
-                self._last_full_text = text
-                self._sent_length = len(text)
+            async with self._state_lock:
+                self._last_full_text = final_text
+                self._pending_text = None
                 self._stream_index += 1
                 self.sent_chunks += 1
-                self._last_flush_time = time.time()
-
-                if final:
-                    self._is_done = True
-                    logger.info(
-                        f'流式会话已终结: user={self._user_openid} chunks={self.sent_chunks} '
-                        f"content_type={STREAM_CONTENT_TYPE_MARKDOWN} msg_seq={body.get('msg_seq', '')} "
-                        f"index={body.get('index', '')} length={len(content)} (DONE 已发送)"
-                    )
-                else:
-                    logger.debug(
-                        f'流式 flush 成功: user={self._user_openid} '
-                        f"content_type={STREAM_CONTENT_TYPE_MARKDOWN} msg_seq={body.get('msg_seq', '')} "
-                        f"index={body.get('index', '')} length={len(content)} sent_chunks={self.sent_chunks}"
-                    )
-
-            except Exception as e:
-                error_detail = ""
-                if isinstance(e, httpx.HTTPStatusError):
-                    try:
-                        error_detail = f" status={e.response.status_code} body={e.response.text[:300]}"
-                    except Exception:
-                        error_detail = f" status={e.response.status_code}"
-                if final:
-                    self._is_done = True  # 失败也标记结束
-                    logger.warning(
-                        f'流式终结分片发送失败: user={self._user_openid} chunks={self.sent_chunks} '
-                        f'index={self._stream_index}{error_detail}',
-                        exc_info=True,
-                    )
-                else:
-                    logger.warning(
-                        f'流式 flush 失败: user={self._user_openid} index={self._stream_index}{error_detail}',
-                        exc_info=True,
-                    )
-
-            finally:
-                self._pending_text = None
+                self._last_flush_time = time.monotonic()
+                self._state = STATE_DONE
+                self.last_error = None
+            logger.info(
+                f"流式会话已终结: user={self._user_openid} chunks={self.sent_chunks} "
+                f"content_type={self._content_type} msg_seq={body['msg_seq']} "
+                f"index={index} length={len(final_text)}"
+            )
+            return True

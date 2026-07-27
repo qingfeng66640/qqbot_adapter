@@ -245,6 +245,29 @@ class QQBotService(BaseService):
                 "error": "initial_text 不能为空",
             }
 
+        if not isinstance(event_id, str):
+            return {
+                "success": False,
+                "controller": None,
+                "error": "event_id 必须为字符串",
+            }
+        if not isinstance(msg_id, str):
+            return {
+                "success": False,
+                "controller": None,
+                "error": "msg_id 必须为字符串",
+            }
+
+        user_openid = user_openid.strip()
+        event_id = event_id.strip()
+        msg_id = msg_id.strip()
+        if event_id and msg_id:
+            return {
+                "success": False,
+                "controller": None,
+                "error": "event_id 和 msg_id 不能同时提供",
+            }
+
         config = getattr(self.plugin, "config", None)
         features = getattr(config, "features", None)
         if features is None or not features.streaming:
@@ -258,21 +281,19 @@ class QQBotService(BaseService):
         if send_handler is None:
             return {"success": False, "controller": None, "error": "SendHandler 未初始化"}
 
-        if not event_id:
-            event_id = msg_id or user_openid
-
         try:
-            controller = await send_handler.send_stream(
+            result = await send_handler.send_stream(
                 text=initial_text,
                 user_openid=user_openid,
                 event_id=event_id,
                 msg_id=msg_id,
             )
-            if controller is None:
+            controller = result.get("controller")
+            if not result.get("success") or controller is None:
                 return {
                     "success": False,
                     "controller": None,
-                    "error": "流式会话启动失败",
+                    "error": result.get("error") or "流式会话启动失败",
                 }
             return {"success": True, "controller": controller, "error": None}
         except Exception:

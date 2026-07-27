@@ -151,6 +151,7 @@ class QQBotAdapter(BaseAdapter):
             passive_reply_rate=config.features.passive_reply_rate,
             debug_log_outbound_payload=config.features.debug_log_outbound_payload,
             streaming_update_interval_ms=config.features.streaming_update_interval_ms,
+            streaming_content_type=config.features.streaming_content_type,
         )
 
         # 创建消息处理器
