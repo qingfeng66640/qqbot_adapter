@@ -107,15 +107,18 @@ Core 回复会读取入站 metadata 中的原始 `msg_id` 和时间戳：
 
 协议行为：
 
-- 先发送 `msg_type=6` 的输入状态通知；
-- 调用 `/v2/users/{user_openid}/stream_messages`；
-- 固定 `input_mode="replace"`；
-- 固定 `content_type="markdown"`，不使用普通 Markdown 的 `msg_type=2`；
+- 首片前尽力发送 `msg_type=6` 的输入状态通知；失败会记录状态，但不阻止流式启动；
+- 调用 `/v2/users/{user_openid}/stream_messages`，所有 Controller 共享 50 QPS 保护；
+- 固定 `input_mode="replace"`，`content_type` 由独立配置选择 `text` 或 `markdown`；
 - `input_state=1` 表示生成中，`input_state=10` 表示完成；
-- 每次更新发送当前完整文本，不能修改已经下发内容的前缀；
-- 同一流式会话共享一个 `msg_seq`，使用递增的 `index` 和首片返回的 `stream_msg_id`；
-- 更新最小间隔由 `streaming_update_interval_ms` 控制。
+- 首片 `index=0` 且不带 `stream_msg_id`，只有响应提供非空 `id` 后才视为启动成功；
+- 每次更新发送当前完整文本，必须保留最后一次成功下发内容的前缀；
+- 同一流式会话共享一个 `msg_seq`，后续使用递增的 `index` 和首片返回的 `stream_msg_id`；
+- 更新最小间隔由 `streaming_update_interval_ms` 控制；
+- DONE 请求成功后会话才进入 `done`，失败时锁定首次终结的正文并保留 index，只能用相同请求体再次调用 `end()` 重试。
 
-必须同时启用 `features.streaming` 和 `features.markdown_support`。Markdown 关闭或首片启动失败时，Service 会返回失败结果，调用方应改用普通文本发送。
+来源字段严格互斥：回复普通用户消息只传 `msg_id`；回复 `INTERACTION_CREATE` 等事件只传 `event_id`；两者都不传时尝试主动流式，并受 QQ 主动消息权限和限额约束。Adapter 不会伪造或互相替代这两个 ID。
+
+只需启用 `features.streaming`。`features.streaming_content_type` 与普通消息的 `features.markdown_support` 相互独立。首片启动失败时 Service 返回结构化错误，调用方可决定是否改用普通文本发送。
 
 `start_streaming()` 当前会返回内部 `StreamingController`，该 Controller 属于实验性接口，不承诺跨版本兼容。详见 [Service API](service-api.md#实验性流式接口)。

@@ -61,6 +61,7 @@ enable_group_message = true
 enable_c2c_message = true
 markdown_support = false
 streaming = false
+streaming_content_type = "markdown"
 
 [http]
 http2 = true
@@ -93,9 +94,10 @@ Adapter 使用 `platform="qq"`。QQ 官方不会返回真实 QQ 号，而是使�
 ### Markdown 与流式
 
 - 普通文本默认使用 `msg_type=0`；启用 `markdown_support` 后使用 `msg_type=2`。
-- QQ 流式接口只支持 C2C，并固定使用 `content_type="markdown"`，不是 `msg_type=2`。
-- 启用流式时必须同时启用 Markdown；否则流式启动失败，调用方应改用普通发送。
+- QQ 流式接口只支持 C2C，使用独立的 `streaming_content_type`，可选 `text` 或 `markdown`，不受普通 `markdown_support` 控制。
 - `streaming=true` 只开放 Service 能力，不会自动将默认 AI 回复改为流式。
+- 用户消息回复只传 `msg_id`，按钮等事件回复只传 `event_id`；两者互斥。均不传时会尝试受 QQ 主动消息权限与限额约束的主动流式。
+- 所有 Controller 共享 `/stream_messages` 50 QPS 保护；单个会话仍按 `streaming_update_interval_ms` 合并更新。
 - `QQBotService.start_streaming()` 返回内部 Controller，当前属于实验性接口，不承诺跨版本兼容。
 
 详见 [消息能力与协议](docs/messaging.md#c2c-流式消息) 和 [Service API](docs/service-api.md#实验性流式接口)。

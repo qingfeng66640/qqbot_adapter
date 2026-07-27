@@ -190,17 +190,19 @@ msg_type=0 + content
 
 ```toml
 [features]
-markdown_support = true
 streaming = true
+streaming_content_type = "markdown" # 或 text
 streaming_update_interval_ms = 500
 ```
 
 注意：
 
 - 流式消息只支持 C2C 私聊；
-- 流式接口固定使用 Markdown，因此必须同时开启 `markdown_support`；
+- 流式正文格式由 `streaming_content_type` 独立控制，不要求开启普通消息的 `markdown_support`；
 - `streaming = true` 不会自动把默认 AI 回复改为流式；
-- 流式发送需要其他插件显式调用实验性的 `QQBotService.start_streaming()`。
+- 流式发送需要其他插件显式调用实验性的 `QQBotService.start_streaming()`；
+- 回复用户消息时使用 `msg_id`，回复按钮等事件时使用 `event_id`，两者不能同时传入；
+- 所有流式会话共享 QQ `/stream_messages` 的 50 QPS 保护。
 
 普通用户如果没有配套插件，应保持：
 

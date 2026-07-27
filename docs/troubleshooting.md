@@ -166,29 +166,32 @@ QQ 官方 C2C 事件通常没有 username。这不是收信故障。可通过 `f
 
 ### 开启 streaming 但没有流式输出
 
-必须同时设置：
+至少设置：
 
 ```toml
 [features]
 streaming = true
-markdown_support = true
+streaming_content_type = "markdown" # 或 text
 ```
 
-此外，默认 Chatter 不会自动调用 `QQBotService.start_streaming()`。`streaming=true` 只是开放 Service 能力，需要其他插件显式启动、更新并结束流式会话。
+`streaming_content_type` 与普通消息的 `markdown_support` 独立。默认 Chatter 不会自动调用 `QQBotService.start_streaming()`；`streaming=true` 只是开放 Service 能力，需要其他插件显式启动、更新并结束流式会话。
 
 ### 流式启动失败后降级
 
-`SendHandler.send_stream()` 在 Markdown 未启用或首片失败时返回 `None`，Service 返回 `success=False`。调用方应改用普通文本发送；该返回不表示 Adapter 会自动把同一段内容补发一次。
+`SendHandler.send_stream()` 在首片失败时返回 `success=False` 和结构化错误，Service 会继续透传。常见 `code` 包括 `missing_stream_msg_id`、`business_error`、`http_error` 和 `network_error`。调用方可据此决定是否改用普通文本发送；Adapter 不会自动把同一段内容补发一次。
+
+若参数同时提供 `msg_id` 与 `event_id`，会在本地直接失败。用户消息回复只传 `msg_id`，按钮等事件回复只传 `event_id`；主动流式两者都不传。
 
 ### 流式中途停止
 
 先区分：
 
-- 日志中出现 `流式 flush 失败` 或 QQ API 错误：属于 QQ 流式发送问题；
+- `controller.last_error` 出现 `prefix_violation`：`replace` 更新缩短或改写了已经成功下发的前缀；
+- `controller.state == "finalizing"` 且 `end()` 返回 `False`：DONE 发送失败，应不传新正文再次调用 `end()`，以相同正文和 index 重试；
 - 上游 LLM 出现 `RemoteProtocolError`、连接中断或模型请求失败，且没有新的完整文本传给 Controller：属于 Chatter/LLM 问题；
-- Controller 未调用 `end()`：流式消息可能不会收到 DONE 终结分片。
+- Controller 未调用 `end()`：流式消息不会收到 DONE 终结分片。
 
-`streaming_update_interval_ms` 只控制刷新最小间隔，不控制 LLM 逐字生成速度。
+`input_notify_error` 只表示输入状态通知失败，不会阻止首片。`streaming_update_interval_ms` 只控制刷新最小间隔，不控制 LLM 逐字生成速度；跨会话另有 `/stream_messages` 50 QPS 共享保护。
 
 ## 媒体与附件
 

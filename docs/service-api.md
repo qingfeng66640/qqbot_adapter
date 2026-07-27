@@ -164,14 +164,17 @@ await service.send_proactive_image(
 
 ### `start_streaming()`
 
+回复普通用户消息时只传 `msg_id`：
+
 ```python
 result = await service.start_streaming(
     user_openid="用户 openid",
     initial_text="正在生成……",
-    event_id="QQ 事件 ID",
     msg_id="原始消息 ID",
 )
 ```
+
+回复按钮等事件时只传 `event_id`。两个字段不能同时提供；都不提供时会尝试受 QQ 主动消息权限与限额约束的主动流式。
 
 返回结构：
 
@@ -183,24 +186,27 @@ result = await service.start_streaming(
 }
 ```
 
-失败时 `controller` 为 `None`，并在 `error` 中说明原因。
+失败时 `controller` 为 `None`。参数错误的 `error` 为字符串；QQ 流式首片失败时为结构化字典，包含 `operation`、`code`、`message`、`retryable` 和 `status_code`。
 
 前置条件：
 
 - 只支持 C2C 私聊；
 - `features.streaming=true`；
-- `features.markdown_support=true`；
 - `user_openid` 和 `initial_text` 不能为空；
-- `SendHandler` 已初始化且 QQ 流式首片成功。
+- `event_id` 与 `msg_id` 必须是互斥的字符串；
+- `SendHandler` 已初始化且 QQ 流式首片返回有效 `id`。
 
-`event_id` 为空时，会依次使用 `msg_id`、`user_openid` 作为追踪值。成功后 Controller 当前提供：
+流式格式由 `features.streaming_content_type` 独立选择 `text` 或 `markdown`，不要求开启普通消息的 `markdown_support`。成功后 Controller 当前提供：
 
-- `await controller.update(full_text)`：提交最新的完整文本，按配置节流刷新；
-- `await controller.end(final_text)`：发送最终完整文本并结束；
-- `controller.is_done`：是否已结束；
-- `controller.sent_chunks`：已成功发送的分片数。
+- `await controller.update(full_text) -> bool`：提交最新完整文本；立即发送时返回实际结果，节流排队时返回 `True`；
+- `await controller.end(final_text=None) -> bool`：发送 DONE；无参数时使用最新待发送或最后成功全文，失败后只能以首次终结时锁定的相同正文重试；
+- `controller.state`：`new`、`streaming`、`finalizing` 或 `done`；
+- `controller.is_done`：DONE 是否已经成功；
+- `controller.last_error`：最近一次致命操作的结构化错误；
+- `controller.sent_chunks`：已成功发送的分片数；
+- `controller.input_notify_sent`、`input_notify_ref_idx`、`input_notify_error`：尽力发送的输入状态结果。
 
-不要直接从 `qqbot_adapter.src` 导入或自行构造 Controller。若不接受实验性接口，请使用 `send_proactive_text()` 等稳定 Service 方法。
+所有 Controller 共享 `/stream_messages` 50 QPS 保护。`input_notify` 不经过该限流器。不要直接从 `qqbot_adapter.src` 导入或自行构造 Controller。若不接受实验性接口，请使用 `send_proactive_text()` 等稳定 Service 方法。
 
 ## 状态查询
 

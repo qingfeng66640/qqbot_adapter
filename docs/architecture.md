@@ -53,8 +53,8 @@ qqbot_adapter/
 | `TokenManager` | 获取、缓存和提前刷新 access_token |
 | `GatewayConnection` | 获取 WSS 地址，完成 Hello/Identify/Resume、心跳、Dispatch、Intents 降级和重连 |
 | `MessageHandler` | 将 QQ Dispatch 事件转换为 `MessageEnvelope`，执行名单门控、附件转换、昵称解析和交互 ACK |
-| `SendHandler` | 将 `MessageEnvelope` 或 Service 请求转换为 QQ REST API，处理文本、Markdown、媒体、被动回复和网络重试 |
-| `StreamingController` | 管理一个 C2C 流式会话的 start/update/end、节流、序号和 DONE 状态 |
+| `SendHandler` | 将 `MessageEnvelope` 或 Service 请求转换为 QQ REST API，处理文本、Markdown、媒体、被动回复、网络重试和共享流式限流 |
+| `StreamingController` | 管理一个 C2C 流式会话的状态机、来源 ID、replace 前缀、节流、序号、错误和可重试 DONE |
 | `known_users` | 使用框架 `storage_api` 持久化与 Bot 交互过的用户 |
 | `ssrf_guard` | 校验入站附件下载和出站远程媒体 URL |
 | `chunked_upload` | 实现本地大文件哈希、分片上传与完成协议；当前不是公共 Service 契约 |
@@ -100,7 +100,7 @@ src/handlers/
 9. 最多等待 30 秒接收 READY；
 10. READY 成功后调用 `plugin.bind_adapter(self)`，Service 才能取得该 Adapter。
 
-共享 HTTP client 被 TokenManager、Gateway、入站附件、交互 ACK、出站消息、流式控制器和分片上传复用，避免每个组件重复创建连接池。
+共享 HTTP client 被 TokenManager、Gateway、入站附件、交互 ACK、出站消息、流式控制器和分片上传复用，避免每个组件重复创建连接池。每个 `SendHandler` 还持有一个共享 `StreamMessagesRateLimiter`，其创建的所有 Controller 共用该实例，对 `/stream_messages` 实施 50 QPS 保护；普通消息和 `input_notify` 不经过该限流器。
 
 ## 入站数据流
 

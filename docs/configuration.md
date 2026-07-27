@@ -106,14 +106,16 @@ ban_user_id = ["需要屏蔽的用户 openid"]
 [features]
 markdown_support = true
 streaming = true
+streaming_content_type = "markdown" # text / markdown
 streaming_update_interval_ms = 500
 ```
 
 - `markdown_support = false`：普通文本使用 `msg_type=0`。
 - `markdown_support = true`：普通文本使用 `msg_type=2` 和 `markdown.content`。
 - `streaming` 只开放 C2C 流式能力，且不会自动接入 AI 回复；其他插件需通过 `QQBotService.start_streaming()` 显式触发。
-- QQ 流式接口固定使用 `content_type="markdown"`。因此 `streaming = true` 时还必须启用 `markdown_support`；否则流式启动会失败并由调用方改用普通发送。
+- `streaming_content_type` 独立控制流式正文格式，可选 `text` 或 `markdown`，不受普通 `markdown_support` 影响。
 - `streaming_update_interval_ms` 范围为 `300`～`3000` 毫秒，表示每段更新刷新的最小间隔，不是逐字间隔。
+- 所有流式会话共享 `/stream_messages` 50 QPS 保护；该限制不作用于普通消息和 `input_notify`。
 - `start_streaming()` 返回的 Controller 当前属于实验性接口，详见 [Service API](service-api.md#实验性流式接口)。
 
 ## 被动回复概率
