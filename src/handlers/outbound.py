@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import random
 import time
 from datetime import datetime, timezone
@@ -331,8 +332,27 @@ class SendHandler:
         group_info = message_info.get("group_info")
         user_info = message_info.get("user_info")
 
-        # 提取文本内容
-        text_content = self._extract_text(segments)
+        if group_info:
+            target_type = "group"
+            target_id = metadata.get("qq_group_openid", "") or group_info.get("group_id", "")
+            if not target_id:
+                logger.error("群聊消息缺少 group_openid")
+                return
+        elif user_info:
+            target_type = "user"
+            target_id = metadata.get("qq_user_openid", "") or user_info.get("user_id", "")
+            if not target_id:
+                logger.error("单聊消息缺少 user_openid")
+                return
+        else:
+            logger.error("消息缺少目标信息（group_info 或 user_info），无法发送")
+            return
+
+        # 提取文本，并仅在群聊中将 at 段渲染为 QQ 官方标签
+        text_content = self._render_text_segments(
+            segments,
+            render_mentions=target_type == "group",
+        )
 
         # 提取 msg_id 用于被动回复
         msg_id = metadata.get("qq_event_id", "")
@@ -356,22 +376,6 @@ class SendHandler:
             "Authorization": f"QQBot {token}",
             "Content-Type": "application/json",
         }
-
-        if group_info:
-            target_type = "group"
-            target_id = metadata.get("qq_group_openid", "") or group_info.get("group_id", "")
-            if not target_id:
-                logger.error("群聊消息缺少 group_openid")
-                return
-        elif user_info:
-            target_type = "user"
-            target_id = metadata.get("qq_user_openid", "") or user_info.get("user_id", "")
-            if not target_id:
-                logger.error("单聊消息缺少 user_openid")
-                return
-        else:
-            logger.error("消息缺少目标信息（group_info 或 user_info），无法发送")
-            return
 
         # 1. 发送文本
         if text_content:
@@ -692,14 +696,20 @@ class SendHandler:
 
         return True
 
-    def _extract_text(self, segments: list[dict[str, Any]]) -> str:
-        """从消息段列表中提取文本内容。
+    def _render_text_segments(
+        self,
+        segments: list[dict[str, Any]],
+        *,
+        render_mentions: bool,
+    ) -> str:
+        """按原始顺序渲染文本和群聊 @ 消息段。
 
         Args:
             segments: 消息段列表
+            render_mentions: 是否将 at 段渲染为 QQ 群聊 @ 标签
 
         Returns:
-            str: 合并后的文本内容
+            str: 合并后的出站文本
         """
         texts: list[str] = []
         for seg in segments:
@@ -708,9 +718,16 @@ class SendHandler:
 
             if seg_type == "text" and isinstance(data, str):
                 texts.append(data)
+            elif seg_type == "at" and render_mentions and isinstance(data, str) and data:
+                openid = html.escape(data, quote=True)
+                texts.append(f'<qqbot-at-user id="{openid}" />')
             elif seg_type == "seglist" and isinstance(data, list):
-                # 递归提取嵌套 seglist 中的文本
-                texts.append(self._extract_text(data))
+                texts.append(
+                    self._render_text_segments(
+                        data,
+                        render_mentions=render_mentions,
+                    )
+                )
 
         return "".join(texts)
 

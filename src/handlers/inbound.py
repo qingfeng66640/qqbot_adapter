@@ -316,10 +316,12 @@ class MessageHandler:
         # 调试：打印原始 payload
         self._maybe_log_payload(d, t, features_config)
 
+        bot_was_mentioned = self._is_bot_mentioned(t, mentions)
+
         # ── 群消息门控检查 ──
         gate_result = self._apply_group_message_gate(
-            t=t,
             mentions=mentions,
+            bot_was_mentioned=bot_was_mentioned,
             features_config=features_config,
         )
         if gate_result == "skip":
@@ -363,12 +365,14 @@ class MessageHandler:
             builder.raw_segment(seg)
 
         envelope = builder.build()
+        message_info = envelope["message_info"]
+        message_info.setdefault("extra", {})["bot_was_mentioned"] = bot_was_mentioned
 
         # 存储原始数据用于被动回复
         if "metadata" not in envelope:
             envelope["metadata"] = {}
         envelope["metadata"]["qq_event_id"] = d.get("id", "")
-        envelope["metadata"]["qq_event_type"] = EVENT_GROUP_AT_MESSAGE_CREATE
+        envelope["metadata"]["qq_event_type"] = t
         envelope["metadata"]["qq_group_openid"] = group_openid
         envelope["metadata"]["qq_member_openid"] = member_openid
         if timestamp:
@@ -572,9 +576,19 @@ class MessageHandler:
         return result
 
     @staticmethod
-    def _apply_group_message_gate(
+    def _is_bot_mentioned(
         t: str,
         mentions: list[dict[str, Any]],
+    ) -> bool:
+        """判断 QQ 平台是否已确认当前群消息 @ 了 Bot。"""
+        return t == EVENT_GROUP_AT_MESSAGE_CREATE or any(
+            bool(mention.get("is_you")) for mention in mentions
+        )
+
+    @staticmethod
+    def _apply_group_message_gate(
+        mentions: list[dict[str, Any]],
+        bot_was_mentioned: bool,
         features_config: Any,
     ) -> str:
         """群消息门控：两层检查，返回 "pass" 或 "skip"。
@@ -588,25 +602,24 @@ class MessageHandler:
         也能触发框架命令，可将 require_mention 设为 false。
 
         Args:
-            t: 事件类型
             mentions: @提及列表
+            bot_was_mentioned: 平台是否已确认当前 Bot 被 @
             features_config: 功能特性配置
 
         Returns:
             "pass" 放行 或 "skip" 跳过
         """
         has_any_mention = bool(mentions)
-        was_mentioned = any(m.get("is_you") for m in mentions) or t == "GROUP_AT_MESSAGE_CREATE"
 
         # Layer 1: ignoreOtherMentions — @了其他人但未@bot
         ignore_other = getattr(features_config, "ignore_other_mentions", False)
-        if ignore_other and has_any_mention and not was_mentioned:
+        if ignore_other and has_any_mention and not bot_was_mentioned:
             logger.debug("群消息门控：ignoreOtherMentions — @了其他人但未@bot，跳过")
             return "skip"
 
         # Layer 2: requireMention — 需要@才响应
         require_mention = getattr(features_config, "require_mention", True)
-        if require_mention and not was_mentioned:
+        if require_mention and not bot_was_mentioned:
             logger.debug("群消息门控：requireMention — 未@机器人，跳过")
             return "skip"
 
@@ -619,11 +632,33 @@ class MessageHandler:
     ) -> None:
         """将 INTERACTION_CREATE 标准化后发布给扩展插件。"""
         self._maybe_log_payload(d, EVENT_INTERACTION_CREATE, features_config)
+        params = self._normalize_interaction_create(d)
+        if params is None:
+            return
+
+        bus = get_event_bus()
+        if not bus.get_subscribers(QQBOT_INTERACTION_CREATE_EVENT):
+            logger.warning(
+                "收到 INTERACTION_CREATE 但没有事件消费者，不会自动 ACK: "
+                f"id={params['interaction_id']} type={params['interaction_type']}"
+            )
+        await bus.publish(QQBOT_INTERACTION_CREATE_EVENT, params)
+        logger.info(
+            f"已发布 INTERACTION_CREATE: id={params['interaction_id']} "
+            f"type={params['interaction_type']} scene={params['scene'] or 'unknown'}"
+        )
+
+    @staticmethod
+    def _normalize_interaction_create(d: dict[str, Any]) -> dict[str, Any] | None:
+        """校验并标准化 QQ 互动事件。"""
+        if not isinstance(d, dict):
+            logger.warning("收到非对象 INTERACTION_CREATE，已跳过发布")
+            return None
 
         interaction_id = d.get("id")
         if not isinstance(interaction_id, str) or not interaction_id.strip():
             logger.warning("收到 INTERACTION_CREATE 但没有有效 id，已跳过发布")
-            return
+            return None
         interaction_id = interaction_id.strip()
 
         interaction_type = d.get("type")
@@ -644,29 +679,37 @@ class MessageHandler:
         button_data = resolved.get("button_data")
         button_data = button_data if isinstance(button_data, str) else ""
 
+        chat_scenes = {0: "guild", 1: "group", 2: "c2c"}
+        valid_scenes = {"c2c", "group", "guild"}
+        effective_scene = scene if scene in valid_scenes else chat_scenes.get(chat_type, "")
+        chat_scene = chat_scenes.get(chat_type)
+        if scene in valid_scenes and chat_scene and scene != chat_scene:
+            logger.warning(
+                "INTERACTION_CREATE scene 与 chat_type 冲突，按 scene 处理: "
+                f"id={interaction_id} scene={scene} chat_type={chat_type}"
+            )
+
         target_type = ""
         target_id = ""
         operator_openid = ""
-        if scene == "c2c" or chat_type == 2:
+        if effective_scene == "c2c":
             target_type = "user"
             user_openid = d.get("user_openid")
             if isinstance(user_openid, str):
                 target_id = user_openid
                 operator_openid = user_openid
-        elif scene == "group" or chat_type == 1:
+        elif effective_scene == "group":
             target_type = "group"
             group_openid = d.get("group_openid")
             member_openid = d.get("group_member_openid")
             target_id = group_openid if isinstance(group_openid, str) else ""
             operator_openid = member_openid if isinstance(member_openid, str) else ""
-        elif scene == "guild" or chat_type == 0:
+        elif effective_scene == "guild":
             target_type = "guild"
             guild_id = d.get("guild_id")
             target_id = guild_id if isinstance(guild_id, str) else ""
-            user_id = resolved.get("user_id")
-            operator_openid = user_id if isinstance(user_id, str) else ""
 
-        params = {
+        return {
             "event_id": interaction_id,
             "interaction_id": interaction_id,
             "interaction_type": interaction_type,
@@ -679,8 +722,3 @@ class MessageHandler:
             "button_data": button_data,
             "raw_event": copy.deepcopy(d),
         }
-        await get_event_bus().publish(QQBOT_INTERACTION_CREATE_EVENT, params)
-        logger.info(
-            f"已发布 INTERACTION_CREATE: id={interaction_id} "
-            f"type={interaction_type} scene={scene or 'unknown'}"
-        )
