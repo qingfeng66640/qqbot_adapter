@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from src.core.transport.message_receive.converter import MessageConverter
 from src.kernel.event import EventDecision, get_event_bus
 
 from ..src.handlers import inbound as inbound_module
@@ -58,7 +59,7 @@ async def test_c2c_alias_and_filters(monkeypatch: pytest.MonkeyPatch, features) 
     assert await handler.convert("C2C_MESSAGE_CREATE", payload, "qq", features) is None
 
 
-async def test_group_gate_and_metadata(monkeypatch: pytest.MonkeyPatch, features) -> None:
+async def test_group_gate_and_mention_signal(monkeypatch: pytest.MonkeyPatch, features) -> None:
     monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
     handler = MessageHandler()
     payload = {
@@ -70,16 +71,57 @@ async def test_group_gate_and_metadata(monkeypatch: pytest.MonkeyPatch, features
     }
 
     assert await handler.convert("GROUP_MESSAGE_CREATE", payload, "qq", features) is None
+
     features.require_mention = False
     envelope = await handler.convert("GROUP_MESSAGE_CREATE", payload, "qq", features)
     assert envelope is not None
     assert envelope["message_info"]["group_info"]["group_id"] == "group"
+    assert envelope["message_info"]["extra"]["bot_was_mentioned"] is False
+    assert envelope["metadata"]["qq_event_type"] == "GROUP_MESSAGE_CREATE"
     assert envelope["metadata"]["qq_group_openid"] == "group"
     assert envelope["metadata"]["qq_member_openid"] == "member"
+
+    message = await MessageConverter().envelope_to_message(envelope)
+    assert message.extra["bot_was_mentioned"] is False
 
     features.require_mention = True
     envelope = await handler.convert("GROUP_AT_MESSAGE_CREATE", payload, "qq", features)
     assert envelope is not None
+    assert envelope["message_info"]["extra"]["bot_was_mentioned"] is True
+    assert envelope["metadata"]["qq_event_type"] == "GROUP_AT_MESSAGE_CREATE"
+
+
+@pytest.mark.parametrize(
+    "mentions",
+    [
+        [{"id": "other", "username": "Other"}],
+        [{"id": "bot", "username": "Bot", "is_you": True}],
+    ],
+)
+async def test_group_mention_signal_handles_platform_variants(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+    mentions: list[dict],
+) -> None:
+    monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
+    handler = MessageHandler()
+    payload = {
+        "id": "gmsg",
+        "author": {"member_openid": "member", "username": "name"},
+        "group_openid": "group",
+        "content": "hello",
+        "mentions": mentions,
+    }
+    event_type = (
+        "GROUP_MESSAGE_CREATE"
+        if any(mention.get("is_you") for mention in mentions)
+        else "GROUP_AT_MESSAGE_CREATE"
+    )
+
+    envelope = await handler.convert(event_type, payload, "qq", features)
+
+    assert envelope is not None
+    assert envelope["message_info"]["extra"]["bot_was_mentioned"] is True
 
 
 async def test_content_cleanup_and_quote(features) -> None:
@@ -162,7 +204,7 @@ async def test_empty_message_gets_placeholder() -> None:
                 "channel_id": "channel",
                 "data": {"resolved": {"user_id": "guild-user"}},
             },
-            {"target_type": "guild", "target_id": "guild", "operator_openid": "guild-user"},
+            {"target_type": "guild", "target_id": "guild", "operator_openid": ""},
         ),
     ],
 )
@@ -174,6 +216,7 @@ async def test_interaction_publishes_standard_event(
 ) -> None:
     bus = MagicMock()
     bus.publish = AsyncMock()
+    bus.get_subscribers.return_value = [object()]
     monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
     handler = MessageHandler(http_client=MagicMock())
 
@@ -209,12 +252,56 @@ async def test_interaction_publishes_standard_event(
     handler._http_client.put.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("scene", "chat_type", "expected_type"),
+    [
+        ("c2c", 1, "user"),
+        ("group", 2, "group"),
+        ("guild", 1, "guild"),
+        ("", 2, "user"),
+        ("unknown", 1, "group"),
+    ],
+)
+async def test_interaction_scene_is_authoritative_with_chat_type_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+    scene: str,
+    chat_type: int,
+    expected_type: str,
+) -> None:
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    bus.get_subscribers.return_value = [object()]
+    monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
+
+    payload = {
+        "id": "scene-event",
+        "type": 11,
+        "scene": scene,
+        "chat_type": chat_type,
+        "user_openid": "user",
+        "group_openid": "group",
+        "group_member_openid": "member",
+        "guild_id": "guild",
+        "data": {"resolved": {"user_id": "guild-user"}},
+    }
+    assert await MessageHandler().convert(
+        "INTERACTION_CREATE", payload, "qq", features
+    ) is None
+    params = bus.publish.await_args.args[1]
+    assert params["target_type"] == expected_type
+    if expected_type == "guild":
+        assert params["operator_openid"] == ""
+        assert params["raw_event"]["data"]["resolved"]["user_id"] == "guild-user"
+
+
 async def test_interaction_invalid_fields_and_missing_id(
     monkeypatch: pytest.MonkeyPatch,
     features,
 ) -> None:
     bus = MagicMock()
     bus.publish = AsyncMock()
+    bus.get_subscribers.return_value = [object()]
     monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
     handler = MessageHandler()
 
@@ -270,7 +357,11 @@ async def test_interaction_reaches_real_event_bus_subscriber(features) -> None:
         unsubscribe()
 
 
-async def test_interaction_without_subscribers_is_safe(features) -> None:
+async def test_interaction_without_subscribers_is_safe(
+    features, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(inbound_module.logger, "warning", warnings.append)
     handler = MessageHandler()
     assert await handler.convert(
         "INTERACTION_CREATE",
@@ -278,6 +369,7 @@ async def test_interaction_without_subscribers_is_safe(features) -> None:
         "qq",
         features,
     ) is None
+    assert any("没有事件消费者，不会自动 ACK" in item for item in warnings)
 
 
 async def test_disabled_and_unknown_events_return_none(features) -> None:

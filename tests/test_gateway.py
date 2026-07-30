@@ -114,8 +114,14 @@ async def test_ready_resumed_and_dispatch_callback() -> None:
     await gateway._handle_dispatch("", 2, "RESUMED")
     assert gateway._ready_event.is_set()
 
-    await gateway._handle_dispatch({"id": "m"}, 7, "C2C_MESSAGE_CREATE")
-    callback.assert_awaited_once_with("C2C_MESSAGE_CREATE", {"id": "m"}, 7)
+    interaction = {"id": "i1", "type": 11, "data": {}}
+    await gateway._handle_dispatch(interaction, 7, "INTERACTION_CREATE")
+    callback.assert_awaited_once_with("INTERACTION_CREATE", interaction, 7)
+
+    callback.reset_mock()
+    await gateway._handle_dispatch("", 8, "RESUMED")
+    await gateway._handle_dispatch(interaction, 9, "INTERACTION_CREATE")
+    callback.assert_awaited_once_with("INTERACTION_CREATE", interaction, 9)
 
 
 async def test_invalid_session_paths(fake_ws) -> None:

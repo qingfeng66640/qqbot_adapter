@@ -45,6 +45,93 @@ def test_text_body_and_sequence_wrap(token_provider) -> None:
     assert handler._get_next_msg_seq() == 0
 
 
+def test_render_group_mentions_preserves_nested_segment_order(token_provider) -> None:
+    handler = make_handler(token_provider)
+    segments = [
+        {"type": "text", "data": "A"},
+        {"type": "at", "data": "OPENID-1"},
+        {
+            "type": "seglist",
+            "data": [
+                {"type": "text", "data": "B"},
+                {"type": "at", "data": "OPENID-2"},
+            ],
+        },
+        {"type": "text", "data": "C"},
+    ]
+
+    assert handler._render_text_segments(segments, render_mentions=True) == (
+        'A<qqbot-at-user id="OPENID-1" />B'
+        '<qqbot-at-user id="OPENID-2" />C'
+    )
+
+
+def test_render_mentions_escapes_openid_and_ignores_c2c(token_provider) -> None:
+    handler = make_handler(token_provider)
+    segments = [
+        {"type": "text", "data": "before"},
+        {"type": "at", "data": 'A&B<\"\'>'},
+        {"type": "text", "data": "after"},
+    ]
+
+    assert handler._render_text_segments(segments, render_mentions=True) == (
+        'before<qqbot-at-user id="A&amp;B&lt;&quot;&#x27;&gt;" />after'
+    )
+    assert handler._render_text_segments(segments, render_mentions=False) == "beforeafter"
+
+
+@pytest.mark.parametrize("markdown_support", [False, True])
+async def test_group_at_segment_is_encoded_in_text_body(
+    token_provider,
+    markdown_support: bool,
+) -> None:
+    handler = make_handler(token_provider, markdown_support=markdown_support)
+    handler._post_api = AsyncMock(return_value={})  # type: ignore[method-assign]
+    envelope = {
+        "message_info": {
+            "group_info": {"group_id": "group"},
+            "user_info": {"user_id": "member"},
+        },
+        "message_segment": [
+            {"type": "at", "data": "OPENID"},
+            {"type": "text", "data": " 你好"},
+        ],
+        "metadata": {"qq_group_openid": "group-openid"},
+    }
+
+    await handler._send_message(envelope)
+
+    url, _headers, body = handler._post_api.await_args.args
+    assert url.endswith("/v2/groups/group-openid/messages")
+    expected = '<qqbot-at-user id="OPENID" /> 你好'
+    if markdown_support:
+        assert body["msg_type"] == 2
+        assert body["markdown"]["content"] == expected
+    else:
+        assert body["msg_type"] == 0
+        assert body["content"] == expected
+
+
+async def test_c2c_at_segment_does_not_expose_openid(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(return_value={})  # type: ignore[method-assign]
+    envelope = {
+        "message_info": {"user_info": {"user_id": "user-openid"}},
+        "message_segment": [
+            {"type": "text", "data": "before"},
+            {"type": "at", "data": "MENTIONED-OPENID"},
+            {"type": "text", "data": "after"},
+        ],
+        "metadata": {},
+    }
+
+    await handler._send_message(envelope)
+
+    body = handler._post_api.await_args.args[2]
+    assert body["content"] == "beforeafter"
+    assert "MENTIONED-OPENID" not in body["content"]
+
+
 def test_passive_reply_window_and_probability(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
     handler = make_handler(token_provider)
     recent = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
