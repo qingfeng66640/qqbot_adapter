@@ -116,6 +116,8 @@ Gateway 对 READY 和 RESUMED 自行更新连接状态，不把它们作为业�
 
 `MessageHandler` 将 QQ openid 写入 `MessageEnvelope` 的用户/群信息，并在 metadata 中保留原始事件 ID、事件类型、目标 openid 和时间戳，供出站被动回复使用。
 
+对于群消息，Handler 还会将平台确认的 @Bot 结论写入 `message_info.extra.bot_was_mentioned`。Core 的现有转换器会把它透传为 `Message.extra["bot_was_mentioned"]`，无需改变稳定账号身份 `ChatStream.bot_id`。`GROUP_AT_MESSAGE_CREATE` 直接视为 @Bot；普通群事件仅在平台提供 `mentions[*].is_you=true` 时视为 @Bot。
+
 ### Interaction 事件桥接
 
 ```text
@@ -125,7 +127,7 @@ INTERACTION_CREATE
   → 扩展插件处理、ACK 或使用 event_id 回复
 ```
 
-Interaction 不生成 `MessageEnvelope`，因此不会触发默认 Chatter。事件参数使用固定顶层 key，并通过 `raw_event` 深拷贝保留官方异构 payload。Adapter 不依赖具体消费者，也不执行 fallback ACK；没有订阅者时 EventBus 安全返回，事件处理到此结束。
+Interaction 不生成 `MessageEnvelope`，因此不会触发默认 Chatter。事件参数使用固定顶层 key，并通过 `raw_event` 深拷贝保留官方异构 payload。Adapter 不依赖具体消费者，也不执行 fallback ACK；没有订阅者时仍发布事件并记录“不会自动 ACK”的明确日志，事件处理到此结束。
 
 启用该链路要求 `connection.intents` 包含 `INTERACTION (1 << 26)`；同时接收群聊/C2C 消息时可配置组合值 `100663296`。
 
@@ -141,7 +143,7 @@ Core
   → QQ REST API
 ```
 
-`SendHandler` 根据 `MessageEnvelope` 的 `group_info` / `user_info` 和 QQ metadata 确定目标。文本先发送，之后逐个处理受支持的富媒体段。
+`SendHandler` 根据 `MessageEnvelope` 的 `group_info` / `user_info` 和 QQ metadata 确定目标。文本先发送，之后逐个处理受支持的富媒体段。群聊正文渲染会按原顺序将结构化 `at` 段转换为 `<qqbot-at-user id="OPENID" />`；普通文本和 Markdown 共用该转换，C2C 则忽略 `at` 段。
 
 ### Service 主动调用
 

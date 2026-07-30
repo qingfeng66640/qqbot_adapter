@@ -113,6 +113,8 @@ require_mention = false
 
 如果 `ignore_other_mentions=true`，只 @了其他用户而未 @机器人时同样会被忽略。
 
+如果 `GROUP_AT_MESSAGE_CREATE` 已进入 Core，但 Chatter 仍认为未 @Bot，检查转换后的 `Message.extra["bot_was_mentioned"]` 是否为 `True`。QQ 在该事件的 `mentions` 中不会包含 Bot 自身，因此不要用 `mentions` 中的群 `member_openid` 与稳定账号 `ChatStream.bot_id` 比较。Adapter 只负责传递该消息级信号，Chatter 还必须显式消费它。
+
 ### 黑白名单或封禁
 
 检查 `group_list`、`private_list` 和 `ban_user_id` 使用的是 openid，而非真实 QQ 号。名单为空时不执行过滤；有内容的白名单只放行列表内目标。
@@ -123,7 +125,32 @@ require_mention = false
 
 QQ 官方 C2C 事件通常没有 username。这不是收信故障。可通过 `features.user_alias_map` 手动设置，或让同一 openid 在群聊事件中被记录昵称。
 
-## 发送失败
+## Interaction callback
+
+### 按钮一直 loading
+
+依次确认：
+
+1. `connection.intents = 100663296`，并且 QQ 应用已获准订阅 INTERACTION；
+2. Gateway 日志中出现 `已发布 INTERACTION_CREATE`；
+3. 没有出现“没有事件消费者，不会自动 ACK”；
+4. `qqbot_expand` 已加载且 callback 功能未关闭；
+5. Expand 日志中没有未知路由、权限拒绝、callback 超时或 ACK 网络错误。
+
+Adapter 只发布事件，绝不自动 ACK。未安装/未启用 Expand 时，不要发送 `action.type=1`
+callback 按钮。`action.type=1` 表示按钮动作类型；只有事件顶层 `type=11/12` 才需要 ACK，
+两者不是同一个枚举。
+
+### 点击后误触发普通聊天
+
+`INTERACTION_CREATE` 正常会返回 `None`，不会创建 `MessageEnvelope`。如果点击后出现一条真实
+用户消息，检查按钮是否实际使用了 `action.type=2` 指令按钮；指令按钮本来就会走普通消息链。
+
+### 回复失败或被判为主动消息
+
+Interaction 回复必须把顶层 `id` 作为 `event_id`，不能作为 `msg_id`，两者也不能同时传。
+C2C 流式回复同样只传 `event_id`。目标 openid 无法从事件确认时，消费者应只 ACK，不猜测发送目标。
+
 
 ### 主动消息受限
 
@@ -134,6 +161,16 @@ QQ 官方 C2C 事件通常没有 username。这不是收信故障。可通过 `f
 - 目标是当前 Bot 可见的 `user_openid` 或 `group_openid`；
 - 应用具备对应主动发送能力；
 - 没有触发平台日限额或频率限制。
+
+### 群聊 @ 显示为 OpenID
+
+确认调用方发送的是结构化消息段：
+
+```python
+{"type": "at", "data": "目标成员的 member_openid"}
+```
+
+Adapter 只会转换结构化 `at` 段，不会猜测普通正文里的 `@OPENID`。群聊请求体应出现 `<qqbot-at-user id="OPENID" />`；若 debug 请求体仍是裸 `@OPENID`，说明上游把 @ 提前拼成了普通文本。不要使用 Gateway `READY.user.id` 代替目标成员在当前群内的 `member_openid`。
 
 ### HTTP 400
 

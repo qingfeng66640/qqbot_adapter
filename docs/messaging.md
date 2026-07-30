@@ -44,6 +44,18 @@ Core 回复通过 `MessageEnvelope` 中的目标信息和 QQ metadata 选择 C2C
 
 QQ 官方机器人不会返回真实 QQ 号。`user_openid`、`member_openid` 和 `group_openid` 都是当前 Bot 视角下的标识，不能假设能在不同 Bot 之间复用。
 
+### 群聊 @Bot 信号
+
+QQ 的 `GROUP_AT_MESSAGE_CREATE` 事件本身表示当前 Bot 被 @，且事件中的 `mentions` 不包含 Bot 自身。Adapter 因此不通过 Bot ID 比较判断该事件，而是在入站 `MessageEnvelope` 中写入：
+
+```python
+message_info["extra"]["bot_was_mentioned"] = True
+```
+
+普通 `GROUP_MESSAGE_CREATE` 在平台未提供 `is_you=True` 时写入 `False`。Core 转换后，该值位于 `Message.extra["bot_was_mentioned"]`，供 Chatter 等消费者决定是否回复。
+
+这是当前消息的提及状态，不是 Bot 账号身份；它不会覆盖稳定的 `ChatStream.bot_id`，也不携带 Bot 的群内 `member_openid`。Adapter 只提供信号，具体回复策略由消费者决定。
+
 ## Interaction 事件出口
 
 要接收 `INTERACTION_CREATE`，`connection.intents` 必须包含 `INTERACTION (1 << 26)`。与默认的 `GROUP_AND_C2C_EVENT (1 << 25)` 同时启用时，组合值为 `100663296`。Adapter 不会静默修改该配置。
@@ -109,6 +121,18 @@ Adapter 的平台标识为 `qq`。若旧版本曾使用 `qqbot`，切换后框�
 | 富媒体 | `msg_type=7` | `media.file_info` |
 
 普通文本和 Markdown 由 `features.markdown_support` 统一切换。文本、Markdown 和富媒体请求均携带 `msg_seq`，范围为 `0`～`65535`，超出后回绕。
+
+### 出站 @ 用户
+
+Core 使用 `{"type": "at", "data": "<user_openid>"}` 消息段表达主动 @ 用户。发送群聊消息时，Adapter 会在原位置将该消息段转换为 QQ 官方标签：
+
+```text
+<qqbot-at-user id="OPENID" />
+```
+
+该转换同时适用于普通文本的 `content` 和 Markdown 的 `markdown.content`，嵌套 `seglist` 中的文本与 @ 段也会保持原始顺序。`user_openid` 写入标签属性前会执行 HTML 属性转义。
+
+QQ 官方仅声明群聊和文字子频道支持该 @ 标签；本 Adapter 的 C2C 出站消息会忽略 `at` 段，不发送标签或原始 OpenID。引用回复是否附带 `at` 段由 Core 决定，Adapter 只渲染实际收到的消息段。
 
 ### 富媒体
 

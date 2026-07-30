@@ -22,9 +22,11 @@
 - QQ 官方 WebSocket OpCode Gateway：Hello、Identify、Heartbeat、Resume 和 Dispatch。
 - Intents 鉴权失败时自动逐级降级，并使用指数退避和随机抖动重连。
 - 普通文本与 QQ Markdown 可配置切换，文本、Markdown 和富媒体均携带 `msg_seq`。
+- 群聊入站会传递平台确认的 `bot_was_mentioned` 信号，出站 `at` 段使用 QQ 官方标签渲染用户名称。
 - 5 分钟窗口内优先使用被动回复，可配置概率；不可用时改用主动消息。
 - 支持文本、图片、视频、语音和文件消息段；远程媒体经过 SSRF 防护。
 - 提供跨插件 `QQBotService`：主动发送、已知用户查询、状态查询和实验性 C2C 流式能力。
+- 将 `INTERACTION_CREATE` 标准化后发布为 `qqbot_adapter.interaction_create`，不生成普通消息、不自动 ACK。
 - 所有组件共享一个 `httpx.AsyncClient`，支持 keep-alive、HTTP/2 和网络错误重试。
 
 ## 快速开始
@@ -67,7 +69,7 @@ streaming_content_type = "markdown"
 http2 = true
 ```
 
-开发测试建议使用 `sandbox`；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。完整常用配置见 [配置指南](docs/configuration.md)。
+开发测试建议使用 `sandbox`；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。只接收群聊/C2C 消息时使用默认 `33554432`；如需 callback 按钮，再显式设置 `intents = 100663296`（`1 << 25 | 1 << 26`）。Adapter 不会静默修改该配置。完整常用配置见 [配置指南](docs/configuration.md)。
 
 ### 3. 启动
 
@@ -105,6 +107,26 @@ Adapter 使用 `platform="qq"`。QQ 官方不会返回真实 QQ 号，而是使�
 ### 被动回复
 
 收到消息 5 分钟内，Core 回复默认携带原始 `msg_id` 使用被动回复；超时、超过同一消息的回复次数或未命中配置概率时，改用主动消息。主动消息仍受 QQ 平台权限和限额约束。
+
+### 群聊 @
+
+`GROUP_AT_MESSAGE_CREATE` 本身表示当前 Bot 被 @，即使 QQ 返回的 `mentions` 不包含 Bot 自身。Adapter 会将该结论写入 `Message.extra["bot_was_mentioned"]`，但不会覆盖用于账号绑定的 `ChatStream.bot_id`；是否据此回复由 Chatter 决定。
+
+Core 发送结构化 `at` 消息段时，Adapter 在群聊文本或 Markdown 中将其转换为 QQ 官方 `<qqbot-at-user id="OPENID" />` 标签。目标 ID 必须是该成员在当前群内的 `member_openid`；C2C 不支持该标签并会忽略 `at` 段。
+
+详见 [消息能力与协议](docs/messaging.md#群聊-bot-信号)。
+
+### Interaction 事件
+
+收到 `INTERACTION_CREATE` 后，Adapter 发布专用 EventBus 事件
+`qqbot_adapter.interaction_create`，随后返回 `None`。它不会创建 `MessageEnvelope`，因此按钮点击
+不会进入默认 Chatter；Adapter 也不会发送 `PUT /interactions/{id}`。
+
+完整 callback 链路由 `qqbot_expand` 消费并负责唯一一次 ACK。回复 Interaction 必须使用顶层
+`id` 对应的 `event_id`，不能将其当作普通消息 `msg_id`。未安装或未启用 Expand 时，callback
+事件无人应答，因此不应发送 `action.type=1` 的 callback 按钮。
+
+事件字段和部署要求见 [消息能力与协议](docs/messaging.md#interaction-事件出口)。
 
 ## 跨插件 Service
 

@@ -31,10 +31,24 @@ http2 = true
 - `app_id` 和 `app_secret` 必须使用 QQ 开放平台分配的有效凭证。
 - `sandbox` 适合开发测试；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。
 - `33554432` 对应 `GROUP_AND_C2C_EVENT`，用于群聊消息和 C2C 私聊消息。
+- callback 按钮还需要 `INTERACTION (1 << 26)`；两者组合为 `100663296`。插件不会自动修改 intents。
 - 当前实现只创建一个 Gateway，`shard_count` 固定为 `1`，不支持多分片。
 - `enabled = false` 时 Adapter 与公共 Service 均不会注册。
 
 插件不会额外保存 AppSecret 明文副本。旧版本若曾生成 `data/credentials/*.json`，请确认不再需要后手动安全删除。
+
+## Interaction callback
+
+若要发送 `action.type=1` 的 callback 按钮并接收 `INTERACTION_CREATE`：
+
+```toml
+[connection]
+intents = 100663296 # GROUP_AND_C2C_EVENT | INTERACTION
+```
+
+Adapter 只发布 `qqbot_adapter.interaction_create`，不创建普通消息，也不 ACK。必须同时安装并启用
+`qqbot_expand` 作为消费者；否则按钮事件不会应答。QQ 的按钮 `action.type=1` 与事件顶层
+`INTERACTION_CREATE.type=11/12` 是两套不同枚举，不能混用。
 
 ## 消息范围
 
