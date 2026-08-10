@@ -22,14 +22,14 @@ logger = get_logger("qqbot_adapter.send_handler")
 
 # REST API 基础 URL
 API_BASE_SANDBOX = "https://sandbox.api.sgroup.qq.com"
-API_BASE_PRODUCTION = "https://api.sgroup.qq.com"
+API_BASE_PRODUCTION = "https://api.bot.qq.com"
 
-# 被动回复：5 分钟内有效
-PASSIVE_REPLY_WINDOW = 300  # 5 分钟（秒）
-
-# 消息回复限流：同一 msg_id 1小时内最多回复 4 次
-MESSAGE_REPLY_LIMIT = 4
-MESSAGE_REPLY_TTL = 3600  # 1小时（秒）
+# 被动回复规则：按目标场景区分有效期与次数
+C2C_PASSIVE_REPLY_WINDOW = 3600
+C2C_MESSAGE_REPLY_LIMIT = 4
+GROUP_PASSIVE_REPLY_WINDOW = 300
+GROUP_MESSAGE_REPLY_LIMIT = 5
+MESSAGE_REPLY_TTL = 3600  # 限流记录保留 1 小时
 # 限流记录最大容量，防止攻击者用大量不同 msg_id 撑爆内存
 REPLY_LIMITER_MAX_RECORDS = 10000
 
@@ -75,7 +75,7 @@ def _sanitize_proactive_error(e: Exception) -> str:
 class _ReplyLimiter:
     """消息回复限流器。
 
-    同一 msg_id 在 1 小时内最多被动回复 4 次。
+    同一 msg_id 的被动回复次数上限由消息场景决定。
     超时自动降级为主动消息。
 
     内存保护：_records 容量上限 REPLY_LIMITER_MAX_RECORDS，
@@ -83,7 +83,12 @@ class _ReplyLimiter:
     """
 
     def __init__(self) -> None:
-        self._records: dict[str, tuple[int, float]] = {}  # msg_id → (count, first_reply_at)
+        self._records: dict[tuple[str, str, str], tuple[int, float]] = {}
+
+    @staticmethod
+    def _key(target_type: str, target_id: str, msg_id: str) -> tuple[str, str, str]:
+        """构建按场景、目标和消息隔离的限流键。"""
+        return target_type, target_id, msg_id
 
     def _evict_expired(self, now: float) -> None:
         """清理过期记录。"""
@@ -108,11 +113,20 @@ class _ReplyLimiter:
         for mid, _ in sorted_items[:evict_count]:
             del self._records[mid]
 
-    def check(self, msg_id: str) -> tuple[bool, int, str | None]:
+    def check(
+        self,
+        target_type: str,
+        target_id: str,
+        msg_id: str,
+        limit: int,
+    ) -> tuple[bool, int, str | None]:
         """检查是否可以被动回复。
 
         Args:
+            target_type: 目标类型 "group" 或 "user"
+            target_id: 目标 openid
             msg_id: 原始消息 ID
+            limit: 当前消息场景允许的最大回复次数
 
         Returns:
             (allowed, remaining, fallback_reason)
@@ -120,38 +134,41 @@ class _ReplyLimiter:
         now = time.time()
         self._evict_expired(now)
         self._evict_if_too_large()
+        key = self._key(target_type, target_id, msg_id)
 
-        if msg_id not in self._records:
-            return True, MESSAGE_REPLY_LIMIT, None
+        if key not in self._records:
+            return True, limit, None
 
-        count, first_at = self._records[msg_id]
+        count, first_at = self._records[key]
 
         # 检查是否超过 1 小时
         if now - first_at > MESSAGE_REPLY_TTL:
             return False, 0, "expired"
 
         # 检查是否超过次数限制
-        if count >= MESSAGE_REPLY_LIMIT:
+        if count >= limit:
             return False, 0, "limit_exceeded"
 
-        return True, MESSAGE_REPLY_LIMIT - count, None
+        return True, limit - count, None
 
-    def record(self, msg_id: str) -> None:
+    def record(self, target_type: str, target_id: str, msg_id: str) -> None:
         """记录一次回复。
 
         Args:
+            target_type: 目标类型 "group" 或 "user"
+            target_id: 目标 openid
             msg_id: 原始消息 ID
         """
         now = time.time()
-        # 同步清理过期记录，避免 record 单独调用时留下过期项
         self._evict_expired(now)
-        if msg_id not in self._records:
-            self._records[msg_id] = (1, now)
-        elif now - self._records[msg_id][1] > MESSAGE_REPLY_TTL:
-            self._records[msg_id] = (1, now)
+        key = self._key(target_type, target_id, msg_id)
+        if key not in self._records:
+            self._records[key] = (1, now)
+        elif now - self._records[key][1] > MESSAGE_REPLY_TTL:
+            self._records[key] = (1, now)
         else:
-            count, first_at = self._records[msg_id]
-            self._records[msg_id] = (count + 1, first_at)
+            count, first_at = self._records[key]
+            self._records[key] = (count + 1, first_at)
         self._evict_if_too_large()
 
 
@@ -186,6 +203,7 @@ class SendHandler:
         self._bot_name = bot_name
         self._base_url = API_BASE_PRODUCTION if env == "production" else API_BASE_SANDBOX
         self._reply_limiter = _ReplyLimiter()
+        self._passive_reply_locks = [asyncio.Lock() for _ in range(64)]
         # 网络错误重试配置（仅对 httpx.RequestError 重试，HTTP 状态码错误不重试）
         self._retry_max_attempts = max(0, retry_max_attempts)
         self._retry_backoff_base = retry_backoff_base
@@ -354,22 +372,11 @@ class SendHandler:
             render_mentions=target_type == "group",
         )
 
-        # 提取 msg_id 用于被动回复
+        # 提取 msg_id 用于被动回复。概率只在整条 Envelope 内决定一次；
+        # 时间窗口与回复次数在每个最终消息请求前即时复核。
         msg_id = metadata.get("qq_event_id", "")
         qq_timestamp = metadata.get("qq_timestamp", "")
-
-        # 判断是否可以使用被动回复
-        can_passive_reply = self._can_passive_reply(msg_id, qq_timestamp)
-
-        # 消息回复限流检查
-        if can_passive_reply and msg_id:
-            allowed, _remaining, fallback_reason = self._reply_limiter.check(msg_id)
-            if not allowed:
-                reason_text = "超时" if fallback_reason == "expired" else "超过次数限制"
-                logger.info(f"消息 {msg_id} 被动回复不可用（{reason_text}），降级为主动消息")
-                can_passive_reply = False
-
-        can_passive_reply = self._should_use_passive_reply(msg_id, can_passive_reply)
+        passive_reply_selected = self._should_use_passive_reply(msg_id, bool(msg_id))
 
         token = await self._token_provider.ensure_token()
         headers = {
@@ -380,7 +387,13 @@ class SendHandler:
         # 1. 发送文本
         if text_content:
             await self._send_text_message(
-                headers, target_type, target_id, text_content, msg_id, can_passive_reply
+                headers,
+                target_type,
+                target_id,
+                text_content,
+                msg_id,
+                qq_timestamp,
+                passive_reply_selected,
             )
 
         # 2. 发送富媒体附件
@@ -398,8 +411,14 @@ class SendHandler:
                 continue
 
             await self._send_media_message(
-                headers, target_type, target_id, media_data, file_type,
-                msg_id, can_passive_reply,
+                headers,
+                target_type,
+                target_id,
+                media_data,
+                file_type,
+                msg_id,
+                qq_timestamp,
+                passive_reply_selected,
             )
 
     async def _send_text_message(
@@ -409,7 +428,8 @@ class SendHandler:
         target_id: str,
         content: str,
         msg_id: str,
-        can_passive_reply: bool,
+        qq_timestamp: str,
+        passive_reply_selected: bool,
     ) -> None:
         """发送文本消息到 QQ。
 
@@ -419,7 +439,8 @@ class SendHandler:
             target_id: group_openid 或 user_openid
             content: 文本内容
             msg_id: 原始消息 ID（用于被动回复）
-            can_passive_reply: 是否可以使用被动回复
+            qq_timestamp: 原始消息时间戳
+            passive_reply_selected: 当前 Envelope 是否选择被动回复模式
         """
         if not content:
             return
@@ -435,24 +456,36 @@ class SendHandler:
         mode = "Markdown" if msg_type == MSG_TYPE_MARKDOWN else "文本"
         target_label = "群聊" if target_type == "group" else "单聊"
 
-        # 被动回复：带上 msg_id
-        if can_passive_reply and msg_id:
-            body["msg_id"] = msg_id
-            logger.info(
-                f"使用被动回复发送{target_label}{mode}消息到 {target_id} "
-                f"msg_type={msg_type} msg_seq={msg_seq} length={len(content)}"
-            )
-        else:
+        if not passive_reply_selected or not msg_id:
             logger.info(
                 f"使用主动消息发送{target_label}{mode}消息到 {target_id} "
                 f"msg_type={msg_type} msg_seq={msg_seq} length={len(content)}"
             )
+            await self._post_api(url, headers, body)
+            return
 
-        await self._post_api(url, headers, body)
+        async with self._passive_reply_lock(target_type, target_id, msg_id):
+            if self._should_attach_msg_id(
+                target_type,
+                target_id,
+                msg_id,
+                qq_timestamp,
+                passive_reply_selected,
+            ):
+                body["msg_id"] = msg_id
+                logger.info(
+                    f"使用被动回复发送{target_label}{mode}消息到 {target_id} "
+                    f"msg_type={msg_type} msg_seq={msg_seq} length={len(content)}"
+                )
+                await self._post_api(url, headers, body)
+                self._reply_limiter.record(target_type, target_id, msg_id)
+                return
 
-        # 记录被动回复次数
-        if can_passive_reply and msg_id:
-            self._reply_limiter.record(msg_id)
+            logger.info(
+                f"使用主动消息发送{target_label}{mode}消息到 {target_id} "
+                f"msg_type={msg_type} msg_seq={msg_seq} length={len(content)}"
+            )
+            await self._post_api(url, headers, body)
 
     async def _send_media_message(
         self,
@@ -462,7 +495,8 @@ class SendHandler:
         media_data: Any,
         file_type: int,
         msg_id: str,
-        can_passive_reply: bool,
+        qq_timestamp: str,
+        passive_reply_selected: bool,
     ) -> None:
         """发送富媒体消息（图片/视频/语音/文件）到 QQ。
 
@@ -476,7 +510,8 @@ class SendHandler:
             media_data: 媒体数据。str = URL 或 base64；dict = {url, filename, size} 结构
             file_type: 1=图片, 2=视频, 3=语音, 4=文件
             msg_id: 原始消息 ID（用于被动回复）
-            can_passive_reply: 是否可以使用被动回复
+            qq_timestamp: 原始消息时间戳
+            passive_reply_selected: 当前 Envelope 是否选择被动回复模式
         """
         # 解析媒体数据：dict 结构 (来自 file/video segment) 或 纯字符串 (base64/URL)
         if isinstance(media_data, dict):
@@ -505,8 +540,7 @@ class SendHandler:
         target_label = "群聊" if target_type == "group" else "单聊"
         media_source = "base64" if is_base64 else "url"
         logger.info(
-            f"准备上传{target_label}富媒体 file_type={file_type} source={media_source} "
-            f"passive={can_passive_reply and bool(msg_id)}"
+            f"准备上传{target_label}富媒体 file_type={file_type} source={media_source}"
         )
 
         # 外部 URL 需要 SSRF 检查（DNS 解析已异步化）
@@ -531,7 +565,13 @@ class SendHandler:
             # fallback: 发送文本链接
             if isinstance(media_url, str) and media_url.startswith("http"):
                 await self._send_fallback_link(
-                    headers, target_type, target_id, media_url, msg_id, can_passive_reply
+                    headers,
+                    target_type,
+                    target_id,
+                    media_url,
+                    msg_id,
+                    qq_timestamp,
+                    passive_reply_selected,
                 )
             return
 
@@ -560,16 +600,33 @@ class SendHandler:
         if target_type == "group":
             send_body["content"] = ""
 
-        if can_passive_reply and msg_id:
-            send_body["msg_id"] = msg_id
+        if not passive_reply_selected or not msg_id:
+            logger.info(
+                f"发送{target_label}富媒体消息到 {target_id} msg_type={MSG_TYPE_MEDIA} "
+                f"msg_seq={send_body.get('msg_seq', '')} file_type={file_type} passive=False"
+            )
+            await self._post_api(send_url, headers, send_body)
+            return
 
-        logger.info(
-            f"发送{target_label}富媒体消息到 {target_id} msg_type={MSG_TYPE_MEDIA} "
-            f"msg_seq={send_body.get('msg_seq', '')} file_type={file_type} "
-            f"passive={can_passive_reply and bool(msg_id)}"
-        )
+        async with self._passive_reply_lock(target_type, target_id, msg_id):
+            can_passive_reply = self._should_attach_msg_id(
+                target_type,
+                target_id,
+                msg_id,
+                qq_timestamp,
+                passive_reply_selected,
+            )
+            if can_passive_reply:
+                send_body["msg_id"] = msg_id
 
-        await self._post_api(send_url, headers, send_body)
+            logger.info(
+                f"发送{target_label}富媒体消息到 {target_id} msg_type={MSG_TYPE_MEDIA} "
+                f"msg_seq={send_body.get('msg_seq', '')} file_type={file_type} "
+                f"passive={can_passive_reply}"
+            )
+            await self._post_api(send_url, headers, send_body)
+            if can_passive_reply:
+                self._reply_limiter.record(target_type, target_id, msg_id)
 
     async def _post_api(
         self,
@@ -661,25 +718,31 @@ class SendHandler:
             raise last_exception
         raise RuntimeError("unreachable")
 
-    def _can_passive_reply(self, msg_id: str, qq_timestamp: str) -> bool:
-        """判断是否可以使用被动回复机制。
+    @staticmethod
+    def _passive_reply_rules(target_type: str) -> tuple[int, int]:
+        """返回当前消息场景的被动回复有效期和次数上限。"""
+        if target_type == "user":
+            return C2C_PASSIVE_REPLY_WINDOW, C2C_MESSAGE_REPLY_LIMIT
+        if target_type == "group":
+            return GROUP_PASSIVE_REPLY_WINDOW, GROUP_MESSAGE_REPLY_LIMIT
+        return 0, 0
 
-        被动回复条件：有原始 msg_id，且距消息时间不超过 5 分钟。
-
-        Args:
-            msg_id: 原始消息 ID
-            qq_timestamp: QQ 消息时间戳（RFC3339 格式）
-
-        Returns:
-            bool: 是否可以使用被动回复
-        """
+    def _can_passive_reply(
+        self,
+        target_type: str,
+        msg_id: str,
+        qq_timestamp: str,
+    ) -> bool:
+        """判断当前时刻是否仍可使用 msg_id 被动回复。"""
         if not msg_id:
             return False
 
-        # 如果有时间戳，检查是否在 5 分钟窗口内
+        window, _limit = self._passive_reply_rules(target_type)
+        if window <= 0:
+            return False
+
         if qq_timestamp:
             try:
-                # QQ 时间戳格式: "2023-11-06T13:37:18+08:00"
                 dt_str = qq_timestamp.replace("Z", "+00:00")
                 msg_time = datetime.fromisoformat(dt_str)
                 now = datetime.now(timezone.utc)
@@ -688,13 +751,53 @@ class SendHandler:
                     msg_time = msg_time.replace(tzinfo=timezone.utc)
 
                 elapsed = (now - msg_time).total_seconds()
-                return elapsed < PASSIVE_REPLY_WINDOW
+                return elapsed < window
 
             except (ValueError, TypeError):
                 logger.debug(f"无法解析时间戳 {qq_timestamp}，跳过时间窗口检查")
-                return True  # 仍尝试被动回复，让服务端判断是否过期
+                return True
 
         return True
+
+    def _passive_reply_lock(
+        self,
+        target_type: str,
+        target_id: str,
+        msg_id: str,
+    ) -> asyncio.Lock:
+        """返回当前被动回复键对应的分段锁。"""
+        key = (target_type, target_id, msg_id)
+        return self._passive_reply_locks[hash(key) % len(self._passive_reply_locks)]
+
+    def _should_attach_msg_id(
+        self,
+        target_type: str,
+        target_id: str,
+        msg_id: str,
+        qq_timestamp: str,
+        passive_reply_selected: bool,
+    ) -> bool:
+        """在最终消息请求前即时检查是否应携带 msg_id。"""
+        if not passive_reply_selected or not msg_id:
+            return False
+
+        if not self._can_passive_reply(target_type, msg_id, qq_timestamp):
+            logger.info(f"消息 {msg_id} 被动回复已超时，降级为主动消息")
+            return False
+
+        _window, limit = self._passive_reply_rules(target_type)
+        allowed, _remaining, fallback_reason = self._reply_limiter.check(
+            target_type,
+            target_id,
+            msg_id,
+            limit,
+        )
+        if allowed:
+            return True
+
+        reason_text = "超时" if fallback_reason == "expired" else "超过次数限制"
+        logger.info(f"消息 {msg_id} 被动回复不可用（{reason_text}），降级为主动消息")
+        return False
 
     def _render_text_segments(
         self,
@@ -915,7 +1018,8 @@ class SendHandler:
         target_id: str,
         media_url: str,
         msg_id: str,
-        can_passive_reply: bool,
+        qq_timestamp: str,
+        passive_reply_selected: bool,
     ) -> None:
         """媒体发送失败时发送原始 URL 作为文本链接兜底。
 
@@ -925,12 +1029,19 @@ class SendHandler:
             target_id: group_openid 或 user_openid
             media_url: 原始媒体 URL
             msg_id: 原始消息 ID
-            can_passive_reply: 是否可以使用被动回复
+            qq_timestamp: 原始消息时间戳
+            passive_reply_selected: 当前 Envelope 是否选择被动回复模式
         """
         fallback_text = f"\U0001f4ce {media_url}"
         try:
             await self._send_text_message(
-                headers, target_type, target_id, fallback_text, msg_id, can_passive_reply,
+                headers,
+                target_type,
+                target_id,
+                fallback_text,
+                msg_id,
+                qq_timestamp,
+                passive_reply_selected,
             )
             logger.info(f"媒体发送失败，已发送链接兜底: {media_url[:80]}")
         except Exception:

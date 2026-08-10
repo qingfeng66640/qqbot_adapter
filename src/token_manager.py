@@ -12,7 +12,7 @@ from src.kernel.concurrency import TaskInfo, get_task_manager
 logger = get_logger("qqbot_adapter.token")
 
 # API 端点
-TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
+TOKEN_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 
 # Token 刷新策略：在过期前 60 秒刷新（利用新旧 token 共存窗口）
 REFRESH_BEFORE_EXPIRY = 60
