@@ -26,6 +26,10 @@ class ResponseStub:
         return self._data
 
 
+def test_token_endpoint_uses_unified_api_domain() -> None:
+    assert token_module.TOKEN_URL == "https://api.bot.qq.com/app/getAppAccessToken"
+
+
 async def test_fetch_token_posts_credentials_and_sets_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
     client = MagicMock()
     client.post = AsyncMock(return_value=ResponseStub({"access_token": "new", "expires_in": "120"}))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,14 +27,21 @@ def test_reply_limiter_limit_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None
     limiter = _ReplyLimiter()
     monkeypatch.setattr(outbound_module.time, "time", lambda: 100.0)
     for remaining in (4, 3, 2, 1):
-        allowed, current, _ = limiter.check("msg")
+        allowed, current, _ = limiter.check("user", "u", "c2c", 4)
         assert allowed is True
         assert current == remaining
-        limiter.record("msg")
-    assert limiter.check("msg")[:2] == (False, 0)
+        limiter.record("user", "u", "c2c")
+    assert limiter.check("user", "u", "c2c", 4)[:2] == (False, 0)
+
+    for remaining in (5, 4, 3, 2, 1):
+        allowed, current, _ = limiter.check("group", "g", "group", 5)
+        assert allowed is True
+        assert current == remaining
+        limiter.record("group", "g", "group")
+    assert limiter.check("group", "g", "group", 5)[:2] == (False, 0)
 
     monkeypatch.setattr(outbound_module.time, "time", lambda: 4000.0)
-    assert limiter.check("msg")[0] is True
+    assert limiter.check("user", "u", "c2c", 4)[0] is True
 
 
 def test_text_body_and_sequence_wrap(token_provider) -> None:
@@ -134,11 +142,16 @@ async def test_c2c_at_segment_does_not_expose_openid(token_provider) -> None:
 
 def test_passive_reply_window_and_probability(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
     handler = make_handler(token_provider)
-    recent = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
-    old = (datetime.now(timezone.utc) - timedelta(seconds=301)).isoformat()
-    assert handler._can_passive_reply("msg", recent) is True
-    assert handler._can_passive_reply("msg", old) is False
-    assert handler._can_passive_reply("", recent) is False
+    now = datetime.now(timezone.utc)
+    c2c_recent = (now - timedelta(seconds=3599)).isoformat()
+    c2c_old = (now - timedelta(seconds=3601)).isoformat()
+    group_recent = (now - timedelta(seconds=299)).isoformat()
+    group_old = (now - timedelta(seconds=301)).isoformat()
+    assert handler._can_passive_reply("user", "msg", c2c_recent) is True
+    assert handler._can_passive_reply("user", "msg", c2c_old) is False
+    assert handler._can_passive_reply("group", "msg", group_recent) is True
+    assert handler._can_passive_reply("group", "msg", group_old) is False
+    assert handler._can_passive_reply("user", "", c2c_recent) is False
 
     handler._enable_passive_reply_probability = True
     handler._passive_reply_rate = 0.5
@@ -197,12 +210,12 @@ async def test_send_text_passive_and_proactive(token_provider) -> None:
     handler._reply_limiter.record = MagicMock()
     headers = {"Authorization": "QQBot token"}
 
-    await handler._send_text_message(headers, "user", "u", "hello", "msg", True)
+    await handler._send_text_message(headers, "user", "u", "hello", "msg", "", True)
     body = handler._post_api.await_args.args[2]
     assert body["msg_id"] == "msg"
-    handler._reply_limiter.record.assert_called_once_with("msg")
+    handler._reply_limiter.record.assert_called_once_with("user", "u", "msg")
 
-    await handler._send_text_message(headers, "group", "g", "hello", "msg", False)
+    await handler._send_text_message(headers, "group", "g", "hello", "msg", "", False)
     assert "msg_id" not in handler._post_api.await_args.args[2]
 
 
@@ -212,13 +225,103 @@ async def test_media_ssrf_and_url_fallback(monkeypatch: pytest.MonkeyPatch, toke
     handler._send_fallback_link = AsyncMock()  # type: ignore[method-assign]
     monkeypatch.setattr(outbound_module, "is_private_url", AsyncMock(return_value=False))
 
-    await handler._send_media_message({}, "user", "u", "https://example.test/a.png", 1, "msg", True)
+    await handler._send_media_message(
+        {}, "user", "u", "https://example.test/a.png", 1, "msg", "", True
+    )
     handler._send_fallback_link.assert_awaited_once()
 
     outbound_module.is_private_url = AsyncMock(return_value=True)
     handler._post_api.reset_mock()
-    await handler._send_media_message({}, "user", "u", "http://127.0.0.1/a", 1, "msg", True)
+    await handler._send_media_message(
+        {}, "user", "u", "http://127.0.0.1/a", 1, "msg", "", True
+    )
     handler._post_api.assert_not_awaited()
+
+
+async def test_media_rechecks_passive_reply_after_upload(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(
+        side_effect=[{"file_uuid": "uuid", "file_info": "info"}, {}]
+    )  # type: ignore[method-assign]
+    handler._can_passive_reply = MagicMock(return_value=False)  # type: ignore[method-assign]
+    handler._reply_limiter.record = MagicMock()
+
+    await handler._send_media_message(
+        {}, "user", "u", "base64", 1, "msg", "timestamp", True
+    )
+
+    upload_body = handler._post_api.await_args_list[0].args[2]
+    send_body = handler._post_api.await_args_list[1].args[2]
+    assert "msg_id" not in upload_body
+    assert "msg_id" not in send_body
+    handler._can_passive_reply.assert_called_once_with("user", "msg", "timestamp")
+    handler._reply_limiter.record.assert_not_called()
+
+
+async def test_group_fifth_reply_is_passive_and_sixth_is_proactive(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(return_value={})  # type: ignore[method-assign]
+    headers = {"Authorization": "QQBot token"}
+
+    bodies = []
+    for _ in range(6):
+        await handler._send_text_message(
+            headers, "group", "g", "hello", "msg", "", True
+        )
+        bodies.append(handler._post_api.await_args.args[2])
+
+    assert all(body.get("msg_id") == "msg" for body in bodies[:5])
+    assert "msg_id" not in bodies[5]
+
+
+async def test_c2c_fifth_reply_is_proactive(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(return_value={})  # type: ignore[method-assign]
+    headers = {"Authorization": "QQBot token"}
+
+    bodies = []
+    for _ in range(5):
+        await handler._send_text_message(
+            headers, "user", "u", "hello", "msg", "", True
+        )
+        bodies.append(handler._post_api.await_args.args[2])
+
+    assert all(body.get("msg_id") == "msg" for body in bodies[:4])
+    assert "msg_id" not in bodies[4]
+
+
+async def test_passive_reply_quota_isolated_by_scene_and_target(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(return_value={})  # type: ignore[method-assign]
+    headers = {"Authorization": "QQBot token"}
+
+    for _ in range(5):
+        await handler._send_text_message(
+            headers, "group", "g", "hello", "same-msg", "", True
+        )
+
+    await handler._send_text_message(
+        headers, "user", "u", "hello", "same-msg", "", True
+    )
+    assert handler._post_api.await_args.args[2]["msg_id"] == "same-msg"
+
+
+async def test_concurrent_passive_replies_do_not_exceed_quota(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(return_value={})  # type: ignore[method-assign]
+    headers = {"Authorization": "QQBot token"}
+
+    for _ in range(4):
+        await handler._send_text_message(
+            headers, "group", "g", "hello", "msg", "", True
+        )
+
+    await asyncio.gather(
+        handler._send_text_message(headers, "group", "g", "one", "msg", "", True),
+        handler._send_text_message(headers, "group", "g", "two", "msg", "", True),
+    )
+    bodies = [call.args[2] for call in handler._post_api.await_args_list[-2:]]
+    assert sum(body.get("msg_id") == "msg" for body in bodies) == 1
 
 
 async def test_proactive_text_and_image(token_provider, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -236,6 +339,13 @@ async def test_proactive_text_and_image(token_provider, monkeypatch: pytest.Monk
     image_body = handler._post_api.await_args_list[2].args[2]
     assert image_body["msg_type"] == 7
     assert image_body["content"] == ""
+
+
+def test_production_and_sandbox_rest_endpoints(token_provider) -> None:
+    assert make_handler(token_provider, env="production").base_url == "https://api.bot.qq.com"
+    assert make_handler(token_provider, env="sandbox").base_url == (
+        "https://sandbox.api.sgroup.qq.com"
+    )
 
 
 async def test_send_stream_paths(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:
