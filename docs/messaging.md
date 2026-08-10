@@ -148,14 +148,18 @@ QQ 官方仅声明群聊和文字子频道支持该 @ 标签；本 Adapter 的 C
 
 ## 被动回复与主动消息
 
-Core 回复会读取入站 metadata 中的原始 `msg_id` 和时间戳：
+Core 回复会读取入站 metadata 中的原始 `msg_id` 和时间戳，并严格按场景处理：
 
-1. 消息仍处于 5 分钟窗口内时，优先携带 `msg_id` 进行被动回复；
-2. 同一 `msg_id` 在 1 小时内最多记录 4 次被动回复；
-3. 启用概率模式时，再按 `passive_reply_rate` 决定是否使用被动回复；
-4. 超时、超过次数或未命中概率时，发送不带 `msg_id` 的主动消息。
+1. C2C 被动回复有效 60 分钟，同一 `msg_id` 最多成功发送 4 次；
+2. 群聊被动回复有效 5 分钟，同一 `msg_id` 最多成功发送 5 次；
+3. 启用概率模式时，一条 Envelope 只决定一次是否选择被动模式；
+4. 文本、每个媒体最终发送和 URL 兜底都会在实际请求前重新检查时效与剩余次数；
+5. `/files` 上传不携带 `msg_id`、不占次数，只有成功且实际携带 `msg_id` 的最终 `/messages` 请求才计数；同一场景、目标和 `msg_id` 的检查到成功计数会串行化，避免并发请求超额；
+6. 超时、超过次数或未命中概率时，继续发送不带 `msg_id` 的主动消息。
 
-主动消息仍受 QQ 平台的账号权限和限额约束。`QQBotService.send_proactive_*()` 始终发送主动消息，不携带原始 `msg_id`。
+主动消息不适用上述被动时效和次数规则，但仍受 QQ 平台的账号权限、用户开关与限额约束。`QQBotService.send_proactive_*()` 始终发送主动消息，不携带原始 `msg_id`。
+
+production 的 REST、Gateway、WebSocket 与 access token 请求统一使用 `api.bot.qq.com`。官方现有资料仍明确列出 `sandbox.api.sgroup.qq.com` 作为沙箱地址，因此 sandbox 暂保留该地址，不猜测未公布的新域名。分片上传返回的 COS 预签名 URL 始终原样使用。
 
 ## C2C 流式消息
 
