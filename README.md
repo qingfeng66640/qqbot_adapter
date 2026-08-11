@@ -39,7 +39,7 @@
 - **AppID**：应用 ID；
 - **AppSecret**：应用密钥。
 
-插件只使用配置中的 AppSecret 完成认证，不会额外创建明文凭证备份。production 的 Token、REST、Gateway 和 WebSocket 均使用官方统一域名 `api.bot.qq.com`；sandbox 暂沿用官方资料明确列出的 `sandbox.api.sgroup.qq.com`。旧版本若曾生成 `data/credentials/*.json`，请在确认不再需要后手动安全删除。
+插件只使用配置中的 AppSecret 完成认证，不会额外创建明文凭证备份。sandbox 与 production 的 Token、REST、Gateway 和 WebSocket 均使用官方统一域名 `api.bot.qq.com`；`env` 仍用于选择平台运行环境，而不决定请求域名。旧版本若曾生成 `data/credentials/*.json`，请在确认不再需要后手动安全删除。
 
 ### 2. 创建配置
 

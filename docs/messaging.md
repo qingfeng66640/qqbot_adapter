@@ -172,7 +172,7 @@ Core 回复会读取入站 metadata 中的原始 `msg_id` 和时间戳，并严�
 
 主动消息不适用上述被动时效和次数规则，但仍受 QQ 平台的账号权限、用户开关与限额约束。`QQBotService.send_proactive_*()` 始终发送主动消息，不携带原始 `msg_id`。
 
-production 的 REST、Gateway、WebSocket 与 access token 请求统一使用 `api.bot.qq.com`。官方现有资料仍明确列出 `sandbox.api.sgroup.qq.com` 作为沙箱地址，因此 sandbox 暂保留该地址，不猜测未公布的新域名。分片上传返回的 COS 预签名 URL 始终原样使用。
+sandbox 与 production 的 REST、Gateway、WebSocket 与 access token 请求均统一使用 `api.bot.qq.com`。`env` 仍表示平台环境，不改变请求主机。分片上传返回的 COS 预签名 URL 始终原样使用。
 
 ## C2C 流式消息
 
