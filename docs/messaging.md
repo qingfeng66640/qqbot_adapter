@@ -23,6 +23,7 @@ QQ WebSocket Dispatch
 - `GROUP_AT_MESSAGE_CREATE`：群聊 @机器人消息；
 - `GROUP_MESSAGE_CREATE`：普通群消息，是否放行由群聊门控配置决定；
 - `INTERACTION_CREATE`：发布 `qqbot_adapter.interaction_create` EventBus 事件，不生成 `MessageEnvelope`，也不由 Adapter 自动 ACK；
+- `GROUP_JOIN_REQUEST`：发布 `qqbot_adapter.group_join_request` EventBus 事件，不生成 `MessageEnvelope`，也不由 Adapter 自动审批；
 - 好友添加、机器人进群等系统事件只记录日志。
 
 ### 出站
@@ -87,6 +88,18 @@ qqbot_adapter.interaction_create
 `event_id` 与 `interaction_id` 都来自 QQ 事件顶层 `id`：前者用于事件被动回复，后者用于 `/interactions/{id}` ACK。`raw_event` 是原始事件数据的深拷贝，用于保留不同 Interaction 类型下异构的 `data.resolved` 字段。EventBus 订阅者返回参数时必须保持顶层 key 集合不变。
 
 Adapter 不负责 ACK、callback 路由或业务幂等。订阅者应仅对官方要求的 Interaction 类型执行 ACK，并在回复消息或启动流式回复时传 `event_id`，不能把该 ID 作为 `msg_id`。没有订阅者时事件不会进入普通聊天链，也不会得到自动 ACK。
+
+## 入群申请事件出口
+
+`GROUP_JOIN_REQUEST` 使用默认已包含的 `GROUP_AND_C2C_EVENT (1 << 25)`，无需额外启用 Interaction intent；但只有 Bot 是目标群管理员时，QQ 才会投递该事件。Adapter 发布：
+
+```text
+qqbot_adapter.group_join_request
+```
+
+固定字段包括 `event_id`、`group_openid`、`join_request_id`、`member_openid`、`username`、`risk_tips`、`union_openid`、`apply_at`、`apply_source`、`invited_by`、`bot`、`verify_info`、`auto_approved` 和 `raw_event`。其中 `event_id` 等于 `join_request_id`，`raw_event` 是官方 payload 的深拷贝。
+
+`verify_info` 保留验证方式、附言和管理员问答；`auto_approved` 是 QQ 平台自动审批策略的扩展信息，不表示 Adapter 执行了审批。该事件不生成 `MessageEnvelope`，不会触发默认 Chatter。Adapter 不调用审批接口；需要批准或拒绝时，应由受信业务插件订阅该事件并调用 `qqbot_expand` 的群管理 Service。没有消费者时 Adapter 仅记录“不会自动审批”的告警。
 
 Adapter 的平台标识为 `qq`。若旧版本曾使用 `qqbot`，切换后框架会生成不同的会话 `stream_id`，既有会话历史不会自动迁移。多个 QQ Adapter 同时接入时，建议结合 `stream_adapter_affinity` 固定回复 Adapter。
 

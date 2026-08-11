@@ -37,6 +37,8 @@ http2 = true
 
 插件不会额外保存 AppSecret 明文副本。旧版本若曾生成 `data/credentials/*.json`，请确认不再需要后手动安全删除。
 
+`33554432` 还包含 `GROUP_JOIN_REQUEST`。接收该事件不需要额外启用 `INTERACTION`，但 Bot 必须是目标群管理员。Adapter 只发布 `qqbot_adapter.group_join_request`，不会自动审批。
+
 ## Interaction callback
 
 若要发送 `action.type=1` 的 callback 按钮并接收 `INTERACTION_CREATE`：

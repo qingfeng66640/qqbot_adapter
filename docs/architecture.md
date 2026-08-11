@@ -118,6 +118,8 @@ Gateway 对 READY 和 RESUMED 自行更新连接状态，不把它们作为业�
 
 对于群消息，Handler 还会将平台确认的 @Bot 结论写入 `message_info.extra.bot_was_mentioned`。Core 的现有转换器会把它透传为 `Message.extra["bot_was_mentioned"]`，无需改变稳定账号身份 `ChatStream.bot_id`。`GROUP_AT_MESSAGE_CREATE` 直接视为 @Bot；普通群事件仅在平台提供 `mentions[*].is_you=true` 时视为 @Bot。
 
+对于 `GROUP_JOIN_REQUEST`，Handler 校验群、申请和成员 OpenID 后，发布 `qqbot_adapter.group_join_request`，并通过 `raw_event` 深拷贝保留验证问答、风险提示和平台自动审批信息。它不生成 `MessageEnvelope`，也不调用审批 API；审批由受信业务插件通过 `qqbot_expand` 的群管理 Service 执行。
+
 ### Interaction 事件桥接
 
 ```text
