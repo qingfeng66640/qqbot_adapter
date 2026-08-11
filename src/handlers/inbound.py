@@ -29,7 +29,9 @@ EVENT_FRIEND_DEL = "FRIEND_DEL"
 EVENT_GROUP_ADD_ROBOT = "GROUP_ADD_ROBOT"
 EVENT_GROUP_DEL_ROBOT = "GROUP_DEL_ROBOT"
 EVENT_INTERACTION_CREATE = "INTERACTION_CREATE"
+EVENT_GROUP_JOIN_REQUEST = "GROUP_JOIN_REQUEST"
 QQBOT_INTERACTION_CREATE_EVENT = "qqbot_adapter.interaction_create"
+QQBOT_GROUP_JOIN_REQUEST_EVENT = "qqbot_adapter.group_join_request"
 
 
 class MessageHandler:
@@ -37,7 +39,8 @@ class MessageHandler:
 
     将 QQ 官方 Bot 的 Dispatch 事件 JSON 转换为 Neo-MoFox 的 MessageEnvelope。
     支持单聊 (C2C_MESSAGE_CREATE) 和群聊消息 (GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE)。
-    INTERACTION_CREATE 通过专用 EventBus 事件开放，不生成 MessageEnvelope。
+    INTERACTION_CREATE 与 GROUP_JOIN_REQUEST 通过专用 EventBus 事件开放，
+    不生成 MessageEnvelope。
 
     群聊事件 author.username 可直接使用；C2C 事件不返回 username，
     需通过 `get_user_nickname` 跨场景查找（手动映射 > 群聊学习 > 兜底）。
@@ -101,6 +104,9 @@ class MessageHandler:
             return await self._handle_group_at_message(d, t, platform, features_config)
         elif t == EVENT_INTERACTION_CREATE:
             await self._handle_interaction_create(d, features_config)
+            return None
+        elif t == EVENT_GROUP_JOIN_REQUEST:
+            await self._handle_group_join_request(d, features_config)
             return None
         elif t in (EVENT_FRIEND_ADD, EVENT_GROUP_ADD_ROBOT):
             logger.info(f"收到系统事件: {t}")
@@ -624,6 +630,101 @@ class MessageHandler:
             return "skip"
 
         return "pass"
+
+    async def _handle_group_join_request(
+        self,
+        d: dict[str, Any],
+        features_config: Any,
+    ) -> None:
+        """将 GROUP_JOIN_REQUEST 标准化后发布给业务插件。"""
+        self._maybe_log_payload(d, EVENT_GROUP_JOIN_REQUEST, features_config)
+        params = self._normalize_group_join_request(d)
+        if params is None:
+            return
+
+        bus = get_event_bus()
+        if not bus.get_subscribers(QQBOT_GROUP_JOIN_REQUEST_EVENT):
+            logger.warning(
+                "收到 GROUP_JOIN_REQUEST 但没有事件消费者，不会自动审批: "
+                f"group={params['group_openid']} member={params['member_openid']}"
+            )
+        await bus.publish(QQBOT_GROUP_JOIN_REQUEST_EVENT, params)
+        logger.info(
+            "已发布 GROUP_JOIN_REQUEST: "
+            f"group={params['group_openid']} member={params['member_openid']} "
+            f"auto_approved={params['auto_approved'] is not None}"
+        )
+
+    @staticmethod
+    def _normalize_group_join_request(d: dict[str, Any]) -> dict[str, Any] | None:
+        """校验并标准化 QQ 入群申请事件。"""
+        if not isinstance(d, dict):
+            logger.warning("收到非对象 GROUP_JOIN_REQUEST，已跳过发布")
+            return None
+
+        required: dict[str, str] = {}
+        for field in ("group_openid", "join_request_id", "member_openid"):
+            value = d.get(field)
+            if not isinstance(value, str) or not value.strip():
+                logger.warning(f"收到 GROUP_JOIN_REQUEST 但没有有效 {field}，已跳过发布")
+                return None
+            required[field] = value.strip()
+
+        def optional_text(field: str) -> str:
+            value = d.get(field)
+            return value if isinstance(value, str) else ""
+
+        verify_info_raw = d.get("verify_info")
+        verify_info_raw = verify_info_raw if isinstance(verify_info_raw, dict) else {}
+        review_qa_raw = verify_info_raw.get("review_qa_list")
+        review_qa_raw = review_qa_raw if isinstance(review_qa_raw, list) else []
+        review_qa_list: list[dict[str, str]] = []
+        for item in review_qa_raw:
+            if not isinstance(item, dict):
+                continue
+            question = item.get("question")
+            answer = item.get("answer")
+            review_qa_list.append({
+                "question": question if isinstance(question, str) else "",
+                "answer": answer if isinstance(answer, str) else "",
+            })
+
+        method = verify_info_raw.get("method")
+        verify_message = verify_info_raw.get("verify_message")
+        verify_info = {
+            "method": method if isinstance(method, str) else "",
+            "verify_message": verify_message if isinstance(verify_message, str) else "",
+            "review_qa_list": review_qa_list,
+        }
+
+        auto_approved_raw = d.get("auto_approved")
+        auto_approved: dict[str, str] | None = None
+        if isinstance(auto_approved_raw, dict):
+            strategy_id = auto_approved_raw.get("strategy_id")
+            auto_approved = {
+                "strategy_id": strategy_id if isinstance(strategy_id, str) else "",
+            }
+
+        bot = d.get("bot")
+        if not isinstance(bot, bool):
+            bot = None
+
+        return {
+            "event_id": required["join_request_id"],
+            "group_openid": required["group_openid"],
+            "join_request_id": required["join_request_id"],
+            "member_openid": required["member_openid"],
+            "username": optional_text("username"),
+            "risk_tips": optional_text("risk_tips"),
+            "union_openid": optional_text("union_openid"),
+            "apply_at": optional_text("apply_at"),
+            "apply_source": optional_text("apply_source"),
+            "invited_by": optional_text("invited_by"),
+            "bot": bot,
+            "verify_info": verify_info,
+            "auto_approved": auto_approved,
+            "raw_event": copy.deepcopy(d),
+        }
 
     async def _handle_interaction_create(
         self,
