@@ -357,6 +357,121 @@ async def test_interaction_reaches_real_event_bus_subscriber(features) -> None:
         unsubscribe()
 
 
+
+
+async def test_group_join_request_publishes_standard_event(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+) -> None:
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    bus.get_subscribers.return_value = [object()]
+    monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
+    handler = MessageHandler(http_client=MagicMock())
+    payload = {
+        "group_openid": " group ",
+        "join_request_id": " request ",
+        "risk_tips": "安全提示",
+        "union_openid": "union",
+        "member_openid": " member ",
+        "username": "申请人",
+        "apply_at": "2026-08-05T16:21:40+08:00",
+        "apply_source": "self_apply",
+        "invited_by": "inviter",
+        "bot": False,
+        "verify_info": {
+            "method": "admin_review_qa",
+            "verify_message": "附言",
+            "review_qa_list": [
+                {"question": "问题", "answer": "回答"},
+                "invalid",
+            ],
+        },
+        "auto_approved": {"strategy_id": "strategy"},
+    }
+
+    assert await handler.convert("GROUP_JOIN_REQUEST", payload, "qq", features) is None
+
+    bus.publish.assert_awaited_once()
+    event_name, params = bus.publish.await_args.args
+    assert event_name == inbound_module.QQBOT_GROUP_JOIN_REQUEST_EVENT
+    assert set(params) == {
+        "event_id",
+        "group_openid",
+        "join_request_id",
+        "member_openid",
+        "username",
+        "risk_tips",
+        "union_openid",
+        "apply_at",
+        "apply_source",
+        "invited_by",
+        "bot",
+        "verify_info",
+        "auto_approved",
+        "raw_event",
+    }
+    assert params["event_id"] == "request"
+    assert params["group_openid"] == "group"
+    assert params["member_openid"] == "member"
+    assert params["verify_info"]["review_qa_list"] == [
+        {"question": "问题", "answer": "回答"}
+    ]
+    assert params["auto_approved"] == {"strategy_id": "strategy"}
+    assert params["raw_event"] == payload
+    assert params["raw_event"] is not payload
+
+    payload["verify_info"]["review_qa_list"][0]["answer"] = "changed"
+    assert params["raw_event"]["verify_info"]["review_qa_list"][0]["answer"] == "回答"
+    handler._http_client.post.assert_not_called()
+    handler._http_client.put.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"group_openid": " ", "join_request_id": "request", "member_openid": "member"},
+        {"group_openid": "group", "join_request_id": 1, "member_openid": "member"},
+        {"group_openid": "group", "join_request_id": "request", "member_openid": None},
+    ],
+)
+async def test_group_join_request_rejects_invalid_required_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+    payload: dict,
+) -> None:
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    bus.get_subscribers.return_value = [object()]
+    monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
+
+    assert await MessageHandler().convert(
+        "GROUP_JOIN_REQUEST", payload, "qq", features
+    ) is None
+    bus.publish.assert_not_awaited()
+
+
+async def test_group_join_request_optional_fields_and_no_subscriber(
+    features,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(inbound_module.logger, "warning", warnings.append)
+    payload = {
+        "group_openid": "group",
+        "join_request_id": "request",
+        "member_openid": "member",
+        "verify_info": "invalid",
+        "auto_approved": "invalid",
+    }
+
+    assert await MessageHandler().convert(
+        "GROUP_JOIN_REQUEST", payload, "qq", features
+    ) is None
+    assert any("没有事件消费者，不会自动审批" in item for item in warnings)
+
+
 async def test_interaction_without_subscribers_is_safe(
     features, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -129,8 +129,13 @@ async def test_ready_resumed_and_dispatch_callback() -> None:
 
     callback.reset_mock()
     await gateway._handle_dispatch("", 8, "RESUMED")
-    await gateway._handle_dispatch(interaction, 9, "INTERACTION_CREATE")
-    callback.assert_awaited_once_with("INTERACTION_CREATE", interaction, 9)
+    join_request = {
+        "group_openid": "group",
+        "join_request_id": "request",
+        "member_openid": "member",
+    }
+    await gateway._handle_dispatch(join_request, 10, "GROUP_JOIN_REQUEST")
+    callback.assert_awaited_once_with("GROUP_JOIN_REQUEST", join_request, 10)
 
 
 async def test_invalid_session_paths(fake_ws) -> None:
