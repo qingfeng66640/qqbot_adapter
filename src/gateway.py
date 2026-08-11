@@ -38,11 +38,11 @@ OP_HELLO = 10
 OP_HEARTBEAT_ACK = 11
 
 # 网关 API 端点
-GATEWAY_URL_SANDBOX = "https://sandbox.api.sgroup.qq.com/gateway"
+GATEWAY_URL_SANDBOX = "https://api.bot.qq.com/gateway"
 GATEWAY_URL_PRODUCTION = "https://api.bot.qq.com/gateway"
 
 # 硬编码 fallback WSS 地址（当 /gateway 接口不可用时使用）
-FALLBACK_WSS_SANDBOX = "wss://sandbox.api.sgroup.qq.com/websocket/"
+FALLBACK_WSS_SANDBOX = "wss://api.bot.qq.com/websocket/"
 FALLBACK_WSS_PRODUCTION = "wss://api.bot.qq.com/websocket/"
 
 # Dispatch 事件类型

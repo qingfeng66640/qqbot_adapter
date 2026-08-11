@@ -21,7 +21,7 @@ from ..ssrf_guard import is_private_url
 logger = get_logger("qqbot_adapter.send_handler")
 
 # REST API 基础 URL
-API_BASE_SANDBOX = "https://sandbox.api.sgroup.qq.com"
+API_BASE_SANDBOX = "https://api.bot.qq.com"
 API_BASE_PRODUCTION = "https://api.bot.qq.com"
 
 # 被动回复规则：按目标场景区分有效期与次数
