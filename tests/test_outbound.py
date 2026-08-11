@@ -341,11 +341,9 @@ async def test_proactive_text_and_image(token_provider, monkeypatch: pytest.Monk
     assert image_body["content"] == ""
 
 
-def test_production_and_sandbox_rest_endpoints(token_provider) -> None:
+def test_sandbox_and_production_share_rest_endpoint(token_provider) -> None:
     assert make_handler(token_provider, env="production").base_url == "https://api.bot.qq.com"
-    assert make_handler(token_provider, env="sandbox").base_url == (
-        "https://sandbox.api.sgroup.qq.com"
-    )
+    assert make_handler(token_provider, env="sandbox").base_url == "https://api.bot.qq.com"
 
 
 async def test_send_stream_paths(monkeypatch: pytest.MonkeyPatch, token_provider) -> None:

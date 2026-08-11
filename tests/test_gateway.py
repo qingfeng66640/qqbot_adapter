@@ -38,13 +38,13 @@ async def test_get_gateway_url_success_and_fallback() -> None:
 
     assert await gateway._get_gateway_url() == "wss://gateway.test/ws"
     gateway._http_client.get.assert_awaited_once_with(
-        gateway_module.GATEWAY_URL_SANDBOX,
+        "https://api.bot.qq.com/gateway",
         headers={"Authorization": "QQBot token"},
         timeout=gateway_module.GATEWAY_FETCH_TIMEOUT,
     )
 
     gateway._http_client.get = AsyncMock(side_effect=httpx.ConnectError("down"))
-    assert await gateway._get_gateway_url() == gateway_module.FALLBACK_WSS_SANDBOX
+    assert await gateway._get_gateway_url() == "wss://api.bot.qq.com/websocket/"
 
     production = make_gateway(env="production")
     production._http_client.get = AsyncMock(side_effect=httpx.ConnectError("down"))
