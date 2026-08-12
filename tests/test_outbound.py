@@ -238,6 +238,95 @@ async def test_media_ssrf_and_url_fallback(monkeypatch: pytest.MonkeyPatch, toke
     handler._post_api.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("prefix", "payload"),
+    [
+        ("", "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="),
+        ("base64|", "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="),
+        ("data:image/gif;base64,", "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="),
+    ],
+)
+async def test_image_upload_normalizes_base64_prefixes(
+    token_provider,
+    prefix: str,
+    payload: str,
+) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(
+        side_effect=[{"file_info": "info"}, {"id": "message"}]
+    )  # type: ignore[method-assign]
+
+    await handler._send_media_message({}, "group", "g", prefix + payload, 1, "", "", False)
+
+    assert handler._post_api.await_args_list[0].args[2]["file_data"] == payload
+    assert handler._post_api.await_args_list[1].args[2] == {
+        "msg_type": 7,
+        "media": {"file_info": "info"},
+        "msg_seq": 1,
+        "content": "",
+    }
+
+
+async def test_emoji_segment_sends_as_image(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(
+        side_effect=[{"file_info": "info"}, {"id": "message"}]
+    )  # type: ignore[method-assign]
+    envelope = {
+        "message_info": {"user_info": {"user_id": "u"}},
+        "message_segment": [
+            {"type": "emoji", "data": "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}
+        ],
+        "metadata": {},
+    }
+
+    await handler._send_message(envelope)
+
+    assert handler._post_api.await_args_list[0].args[2]["file_type"] == 1
+    assert handler._post_api.await_args_list[1].args[2]["media"] == {"file_info": "info"}
+
+
+@pytest.mark.parametrize(
+    "image_data",
+    [
+        "",
+        "base64|invalid",
+        "data:image/webp;base64,UklGRg==",
+        "data:image/png;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+        "data:text/plain;base64,aGVsbG8=",
+    ],
+)
+async def test_image_upload_rejects_invalid_inline_data(token_provider, image_data: str) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock()  # type: ignore[method-assign]
+
+    await handler._send_media_message({}, "user", "u", image_data, 1, "", "", False)
+
+    handler._post_api.assert_not_awaited()
+
+
+@pytest.mark.parametrize("file_info", ["", "   ", None, 1])
+async def test_media_does_not_send_when_upload_lacks_valid_file_info(
+    token_provider,
+    file_info: object,
+) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(return_value={"file_info": file_info})  # type: ignore[method-assign]
+
+    await handler._send_media_message(
+        {},
+        "user",
+        "u",
+        "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+        1,
+        "",
+        "",
+        False,
+    )
+
+    assert handler._post_api.await_count == 1
+
+
 async def test_media_rechecks_passive_reply_after_upload(token_provider) -> None:
     handler = make_handler(token_provider)
     handler._post_api = AsyncMock(
@@ -247,7 +336,14 @@ async def test_media_rechecks_passive_reply_after_upload(token_provider) -> None
     handler._reply_limiter.record = MagicMock()
 
     await handler._send_media_message(
-        {}, "user", "u", "base64", 1, "msg", "timestamp", True
+        {},
+        "user",
+        "u",
+        "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+        1,
+        "msg",
+        "timestamp",
+        True,
     )
 
     upload_body = handler._post_api.await_args_list[0].args[2]

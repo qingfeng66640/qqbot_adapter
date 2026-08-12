@@ -149,13 +149,15 @@ QQ 官方仅声明群聊和文字子频道支持该 @ 标签；本 Adapter 的 C
 
 ### 富媒体
 
-出站 `image`、`video`、`voice` 和 `file` 消息段会先上传，再使用返回的 `file_info` 发送 `msg_type=7` 消息：
+出站 `image`、`emoji`、`video`、`voice` 和 `file` 消息段会先上传，再使用返回的 `file_info` 发送 `msg_type=7` 消息：
 
 1. 向 C2C 或群文件接口上传 URL/base64 数据；
-2. 使用 `srv_send_msg=false` 获取 `file_info`；
+2. 使用 `srv_send_msg=false` 获取非空的 `file_info`；
 3. 向消息接口发送富媒体请求。
 
-远程 URL 上传同样会执行 SSRF 检查。群聊当前不发送普通文件（QQ 平台限制）；图片、视频和语音按各自媒体类型处理。媒体 URL 上传失败时，适配器会尝试将原始 URL 作为文本链接发送。
+`emoji` 里的 GIF/PNG/JPG 图片表情包按图片（`file_type=1`）发送，不等同于 QQ 原生表情 ID。图片内联数据可使用裸 base64、`base64|<payload>` 或 `data:image/{gif,jpeg,png};base64,<payload>`；Adapter 会剥离前缀、严格校验 base64 与实际 GIF/JPEG/PNG 文件签名，且不会记录完整图片数据。动画 GIF 保持原始字节，避免破坏动画。远程 URL 上传同样会执行 SSRF 检查；仅接受公网 HTTP(S) URL。群聊当前不发送普通文件（QQ 平台限制）；图片、视频和语音按各自媒体类型处理。媒体 URL 上传失败时，适配器会尝试将原始 URL 作为文本链接发送。
+
+`file_info` 是与上传目标绑定、可能带有效期的不透明值。上传响应缺失、为空或类型不正确时，Adapter 不会继续发出第二阶段媒体消息。
 
 内部还实现了本地大文件分片上传能力，但目前未通过 `QQBotService` 作为稳定公共接口开放。
 

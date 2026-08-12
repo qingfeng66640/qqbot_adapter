@@ -418,7 +418,7 @@ class QQBotAdapterPlugin(BasePlugin):
     """QQ 小龙虾 Bot 适配器插件"""
 
     plugin_name = "qqbot_adapter"
-    plugin_version = "1.6.1"
+    plugin_version = "1.6.2"
     plugin_description = "对接腾讯 QQ 官方机器人（小龙虾 Bot），支持 AppID + AppSecret 认证"
     configs = [QQBotAdapterConfig]
 

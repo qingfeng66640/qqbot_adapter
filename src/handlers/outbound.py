@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import html
 import random
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -48,10 +51,91 @@ FILE_TYPE_FILE = 4  # 文件（群聊暂不开放）
 # segment type → file_type 映射
 _SEGMENT_FILE_TYPE_MAP: dict[str, int] = {
     "image": FILE_TYPE_IMAGE,
+    "emoji": FILE_TYPE_IMAGE,
     "video": FILE_TYPE_VIDEO,
     "voice": FILE_TYPE_VOICE,
     "file": FILE_TYPE_FILE,
 }
+
+_IMAGE_DATA_URI_MIME_TYPES = {
+    "image/gif": "gif",
+    "image/jpeg": "jpeg",
+    "image/png": "png",
+}
+_IMAGE_SIGNATURES: dict[str, bytes] = {
+    "gif": b"GIF",
+    "jpeg": b"\xff\xd8\xff",
+    "png": b"\x89PNG\r\n\x1a\n",
+}
+MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+def _image_format(data: bytes) -> str | None:
+    """根据文件签名识别受支持的内联图片格式。"""
+    for image_type, signature in _IMAGE_SIGNATURES.items():
+        if data.startswith(signature):
+            return image_type
+    return None
+
+
+def _normalize_inline_image(value: str) -> tuple[str | None, str | None]:
+    """验证图片 base64，并返回去除传输前缀的纯 payload。"""
+    payload = value.strip()
+    expected_format: str | None = None
+    if payload.startswith("base64|"):
+        payload = payload.removeprefix("base64|")
+    elif payload.startswith("data:"):
+        header, separator, payload = payload.partition(",")
+        if not separator or not header.endswith(";base64"):
+            return None, "图片 data URI 必须使用 base64 编码"
+        mime_type = header[5:-7].lower()
+        expected_format = _IMAGE_DATA_URI_MIME_TYPES.get(mime_type)
+        if expected_format is None:
+            return None, "不支持的图片 data URI 类型"
+
+    if not payload:
+        return None, "图片数据为空"
+    try:
+        decoded = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        return None, "图片 base64 编码无效"
+    if not decoded:
+        return None, "图片数据为空"
+    if len(decoded) > MAX_INLINE_IMAGE_BYTES:
+        return None, "图片数据超过大小限制"
+
+    actual_format = _image_format(decoded)
+    if actual_format is None:
+        return None, "仅支持 GIF、JPEG、PNG 图片"
+    if expected_format is not None and actual_format != expected_format:
+        return None, "图片 MIME 类型与实际内容不一致"
+    return payload, None
+
+
+def _normalize_media_source(
+    media_data: Any,
+    file_type: int,
+) -> tuple[str | None, bool, str | None]:
+    """将媒体数据标准化为 QQ 上传 API 的 URL 或纯 base64 数据。"""
+    if isinstance(media_data, dict):
+        source = media_data.get("url", "") or media_data.get("data", "")
+    elif isinstance(media_data, str):
+        source = media_data
+    else:
+        return None, False, "媒体数据格式不支持"
+    if not isinstance(source, str) or not source.strip():
+        return None, False, "媒体数据为空"
+
+    source = source.strip()
+    parsed = urlparse(source)
+    if parsed.scheme.lower() in {"http", "https"}:
+        return source, True, None
+    if file_type == FILE_TYPE_IMAGE:
+        payload, error = _normalize_inline_image(source)
+        return payload, False, error
+    if parsed.scheme:
+        return None, False, "媒体地址协议不支持"
+    return source, False, None
 
 
 def _sanitize_proactive_error(e: Exception) -> str:
@@ -513,20 +597,9 @@ class SendHandler:
             qq_timestamp: 原始消息时间戳
             passive_reply_selected: 当前 Envelope 是否选择被动回复模式
         """
-        # 解析媒体数据：dict 结构 (来自 file/video segment) 或 纯字符串 (base64/URL)
-        if isinstance(media_data, dict):
-            media_url = media_data.get("url", "")
-            # 如果没有 url，尝试 data 字段（base64）
-            if not media_url:
-                media_url = media_data.get("data", "")
-        elif isinstance(media_data, str):
-            media_url = media_data
-        else:
-            logger.error(f"媒体数据格式不支持: {type(media_data)}")
-            return
-
-        if not media_url:
-            logger.error("媒体数据为空，无法发送")
+        media_source, is_url, source_error = _normalize_media_source(media_data, file_type)
+        if source_error or media_source is None:
+            logger.error(f"媒体数据无效: {source_error or '未知错误'}")
             return
 
         # 步骤 1：上传媒体
@@ -535,17 +608,15 @@ class SendHandler:
         else:
             upload_url = f"{self._base_url}/v2/users/{target_id}/files"
 
-        # 判断是 URL 还是 base64
-        is_base64 = not str(media_url).startswith("http")
         target_label = "群聊" if target_type == "group" else "单聊"
-        media_source = "base64" if is_base64 else "url"
+        media_source_type = "url" if is_url else "base64"
         logger.info(
-            f"准备上传{target_label}富媒体 file_type={file_type} source={media_source}"
+            f"准备上传{target_label}富媒体 file_type={file_type} source={media_source_type}"
         )
 
         # 外部 URL 需要 SSRF 检查（DNS 解析已异步化）
-        if not is_base64 and isinstance(media_url, str) and await is_private_url(media_url):
-            logger.warning(f"SSRF 检查阻止上传: {str(media_url)[:100]}")
+        if is_url and await is_private_url(media_source):
+            logger.warning(f"SSRF 检查阻止上传: {media_source[:100]}")
             return
 
         upload_body: dict[str, Any] = {
@@ -553,35 +624,34 @@ class SendHandler:
             "srv_send_msg": False,  # 推荐模式：仅上传不发送
         }
 
-        if is_base64:
-            upload_body["file_data"] = media_url
+        if is_url:
+            upload_body["url"] = media_source
         else:
-            upload_body["url"] = media_url
+            upload_body["file_data"] = media_source
 
         try:
             upload_resp = await self._post_api(upload_url, headers, upload_body)
         except Exception:
             logger.error(f"上传媒体失败 (file_type={file_type})", exc_info=True)
             # fallback: 发送文本链接
-            if isinstance(media_url, str) and media_url.startswith("http"):
+            if is_url:
                 await self._send_fallback_link(
                     headers,
                     target_type,
                     target_id,
-                    media_url,
+                    media_source,
                     msg_id,
                     qq_timestamp,
                     passive_reply_selected,
                 )
             return
 
-        file_uuid = upload_resp.get("file_uuid", "")
-        file_info = upload_resp.get("file_info", "")
+        file_info = upload_resp.get("file_info", "") if isinstance(upload_resp, dict) else ""
 
-        if not file_uuid:
+        if not isinstance(file_info, str) or not file_info.strip():
             code_val = upload_resp.get("code", "") if isinstance(upload_resp, dict) else ""
             msg_val = str(upload_resp.get("message", ""))[:120] if isinstance(upload_resp, dict) else ""
-            logger.error(f"上传媒体失败，响应中没有 file_uuid: code={code_val} message={msg_val}")
+            logger.error(f"上传媒体失败，响应中没有有效 file_info: code={code_val} message={msg_val}")
             return
 
         # 步骤 2：发送 media 消息 (msg_type=7)
@@ -591,12 +661,10 @@ class SendHandler:
             send_url = f"{self._base_url}/v2/users/{target_id}/messages"
 
         send_body: dict[str, Any] = {
-            "msg_type": MSG_TYPE_MEDIA,  # 富媒体消息
+            "msg_type": MSG_TYPE_MEDIA,
             "media": {"file_info": file_info},
             "msg_seq": self._get_next_msg_seq(),
         }
-
-        # 群聊 msg_type=7 content 仍为必填，填空字符串
         if target_type == "group":
             send_body["content"] = ""
 
@@ -945,10 +1013,15 @@ class SendHandler:
             对外 error 信息做白名单过滤，详细错误只进日志。
         """
         try:
-            # 外部 URL 需要 SSRF 检查（与 _send_media_message 对齐，DNS 解析已异步化）
-            is_url = image_data.startswith("http")
-            if is_url and await is_private_url(image_data):
-                logger.warning(f"SSRF 检查阻止主动上传: {image_data[:100]}")
+            image_source, is_url, source_error = _normalize_media_source(
+                image_data,
+                FILE_TYPE_IMAGE,
+            )
+            if source_error or image_source is None:
+                logger.warning(f"主动图片数据无效: {source_error or '未知错误'}")
+                return {"success": False, "error": "图片数据无效"}
+            if is_url and await is_private_url(image_source):
+                logger.warning(f"SSRF 检查阻止主动上传: {image_source[:100]}")
                 return {"success": False, "error": "URL 未通过 SSRF 检查"}
 
             token = await self._token_provider.ensure_token()
@@ -973,15 +1046,18 @@ class SendHandler:
                 "srv_send_msg": False,
             }
             if is_base64:
-                upload_body["file_data"] = image_data
+                upload_body["file_data"] = image_source
             else:
-                upload_body["url"] = image_data
+                upload_body["url"] = image_source
 
             upload_resp = await self._post_api(upload_url, headers, upload_body)
-            file_info = upload_resp.get("file_info", "")
-            if not file_info:
-                # 不输出完整 upload_resp（可能含 QQ 内部 trace），仅记关键字段
-                logger.error(f"主动图片发送失败：响应缺少 file_info, code={upload_resp.get('code', '') if isinstance(upload_resp, dict) else ''}, message={str(upload_resp.get('message', ''))[:120] if isinstance(upload_resp, dict) else ''}")
+            file_info = upload_resp.get("file_info", "") if isinstance(upload_resp, dict) else ""
+            if not isinstance(file_info, str) or not file_info.strip():
+                logger.error(
+                    "主动图片发送失败：响应缺少有效 file_info, "
+                    f"code={upload_resp.get('code', '') if isinstance(upload_resp, dict) else ''}, "
+                    f"message={str(upload_resp.get('message', ''))[:120] if isinstance(upload_resp, dict) else ''}"
+                )
                 return {"success": False, "error": "媒体上传失败"}
 
             # 发送 media 消息
