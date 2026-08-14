@@ -40,6 +40,44 @@ http2 = true
 
 `33554432` 还包含 `GROUP_JOIN_REQUEST`。接收该事件不需要额外启用 `INTERACTION`，但 Bot 必须是目标群管理员。Adapter 只发布 `qqbot_adapter.group_join_request`，不会自动审批。
 
+## Gateway Intents
+
+`connection.intents` 是按位组合的整数掩码。需要同时订阅多个事件域时，使用按位或（`|`）合并对应 bit，并将计算后的十进制值写入 TOML。Adapter 会在 Identify 中原样发送该值，不会静默补充未配置的 intent。
+
+| Bit | 名称 | 十进制值 | 当前用途 |
+| --- | --- | ---: | --- |
+| `1 << 0` | `GUILDS` | `1` | 频道基础事件；Gateway 可识别该位 |
+| `1 << 1` | `GUILD_MEMBERS` | `2` | 频道成员事件；Gateway 可识别并参与降级探测 |
+| `1 << 9` | `GUILD_MESSAGES` | `512` | 私域频道消息；Gateway 可识别并参与降级探测 |
+| `1 << 12` | `DIRECT_MESSAGE` | `4096` | 频道私信；Gateway 可识别并参与降级探测 |
+| `1 << 24` | `GROUP_MEMBER_EVENT` | `16777216` | `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` |
+| `1 << 25` | `GROUP_AND_C2C_EVENT` | `33554432` | QQ 群聊、C2C、入群申请等事件；默认值 |
+| `1 << 26` | `INTERACTION` | `67108864` | `INTERACTION_CREATE`，用于 callback 按钮等交互 |
+| `1 << 27` | `MESSAGE_AUDIT` | `134217728` | 消息审核事件；Gateway 可识别该位 |
+| `1 << 28` | `FORUMS_EVENT` | `268435456` | 论坛事件；Gateway 可识别该位 |
+| `1 << 29` | `AUDIO_ACTION` | `536870912` | 音频操作事件；Gateway 可识别该位 |
+| `1 << 30` | `PUBLIC_GUILD_MESSAGES` | `1073741824` | 公域频道消息；Gateway 可识别并参与降级探测 |
+
+“Gateway 可识别”仅表示日志能够显示名称或鉴权失败时能够处理该 bit，不代表 Adapter 已将该事件转换为 `MessageEnvelope` 或稳定 EventBus 事件。当前明确开放的消息和事件范围见[消息能力与协议](messaging.md)。
+
+常用组合：
+
+| 需求 | 表达式 | 配置值 |
+| --- | --- | ---: |
+| 普通群聊与 C2C | `1 << 25` | `33554432` |
+| 普通群聊/C2C + 群成员事件 | `(1 << 25) | (1 << 24)` | `50331648` |
+| 普通群聊/C2C + Interaction | `(1 << 25) | (1 << 26)` | `100663296` |
+| 普通群聊/C2C + 群成员事件 + Interaction | `(1 << 24) | (1 << 25) | (1 << 26)` | `117440512` |
+
+例如，同时接收普通消息、群成员变更和 Interaction：
+
+```toml
+[connection]
+intents = 117440512
+```
+
+配置前必须先在 QQ 开放平台为当前应用取得对应事件权限。若 Identify 鉴权失败，Adapter 会按既定顺序逐位移除部分 intent 并重连，以探测应用实际可用权限；该降级不等于自动取得权限，也不应替代正确配置。最终运行时 intents 可能少于配置值，应结合启动日志确认实际订阅结果。
+
 ## Interaction callback
 
 若要发送 `action.type=1` 的 callback 按钮并接收 `INTERACTION_CREATE`：

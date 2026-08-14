@@ -71,7 +71,17 @@ streaming_content_type = "markdown"
 http2 = true
 ```
 
-开发测试建议使用 `sandbox`；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。只接收群聊/C2C 消息时使用默认 `33554432`；如需 callback 按钮，再显式设置 `intents = 100663296`（`1 << 25 | 1 << 26`）。Adapter 不会静默修改该配置。完整常用配置见 [配置指南](docs/configuration.md)。
+开发测试建议使用 `sandbox`；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。只接收群聊/C2C 消息时使用默认 `33554432`。常用 intents 组合如下：
+
+| 需求 | `connection.intents` |
+| --- | ---: |
+| 普通群聊与 C2C | `33554432` |
+| 普通群聊/C2C + 群成员事件 | `50331648` |
+| 普通群聊/C2C + Interaction | `100663296` |
+| 普通群聊/C2C + 群成员事件 + Interaction | `117440512` |
+
+Intents 是按位组合的事件订阅掩码。对应权限必须先在 QQ 开放平台开通；Adapter 会在 Identify 中原样发送配置值，不会静默加入 `GROUP_MEMBER_EVENT (1 << 24)` 或 `INTERACTION (1 << 26)`。鉴权失败后的自动降级仅用于探测可用权限，不代表自动获得权限。完整 bit 对照、组合表达式和行为边界见[配置指南](docs/configuration.md#gateway-intents)。
+
 
 ### 3. 启动
 

@@ -141,6 +141,7 @@ qqbot_adapter.group_member_remove
 
 `group_openid` 与 `member_openid` 无效时事件不会发布；`timestamp` 只接受非 bool 的整数，否则为 `0`；`user_openid` 缺失或类型异常时为空字符串。`raw_event` 是官方 payload 的深拷贝。Adapter 只开放标准化事件，不生成 `MessageEnvelope`，不自动欢迎、审批、禁言或执行其他群管理动作；没有消费者时仅记录告警。
 
+## 入站内容转换
 
 ### 文本、引用和 @
 
