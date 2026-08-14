@@ -422,19 +422,35 @@ async def test_concurrent_passive_replies_do_not_exceed_quota(token_provider) ->
 
 async def test_proactive_text_and_image(token_provider, monkeypatch: pytest.MonkeyPatch) -> None:
     handler = make_handler(token_provider, markdown_support=True)
-    handler._post_api = AsyncMock(side_effect=[{"id": "text-id"}, {"file_info": "file"}, {"id": "image-id"}])  # type: ignore[method-assign]
+    handler._post_api = AsyncMock(
+        side_effect=[
+            {"id": "text-id", "ext_info": {"ref_idx": "text-ref"}},
+            {"file_info": "file"},
+            {"id": "image-id", "ext_info": {"ref_idx": "image-ref"}},
+        ]
+    )  # type: ignore[method-assign]
     monkeypatch.setattr(outbound_module, "is_private_url", AsyncMock(return_value=False))
 
-    assert await handler.send_proactive_text("user", "u", "hello") == {"success": True, "message_id": "text-id"}
+    assert await handler.send_proactive_text("user", "u", "hello") == {
+        "success": True,
+        "message_id": "text-id",
+        "ref_idx": "text-ref",
+    }
     assert handler._post_api.await_args_list[0].args[2]["msg_type"] == 2
 
     assert await handler.send_proactive_image("group", "g", "https://example.test/a.png") == {
         "success": True,
         "message_id": "image-id",
+        "ref_idx": "image-ref",
     }
     image_body = handler._post_api.await_args_list[2].args[2]
     assert image_body["msg_type"] == 7
     assert image_body["content"] == ""
+
+
+@pytest.mark.parametrize("response", [{"id": "message-id"}, {"id": "message-id", "ext_info": None}, {"id": "message-id", "ext_info": {"ref_idx": 1}}])
+def test_extract_sent_message_identifiers_tolerates_missing_or_malformed_ref_idx(response: object) -> None:
+    assert outbound_module._extract_sent_message_identifiers(response) == ("message-id", "")
 
 
 def test_sandbox_and_production_share_rest_endpoint(token_provider) -> None:

@@ -37,6 +37,43 @@ async def test_c2c_conversion_records_user_and_metadata(monkeypatch: pytest.Monk
     assert envelope["message_segment"] == {"type": "text", "data": "hello"}
     assert envelope["metadata"]["qq_event_id"] == "msg-1"
     assert envelope["metadata"]["qq_user_openid"] == "user-12345678"
+    assert envelope["message_info"]["extra"]["qq_ref_idx"] == ""
+
+
+async def test_c2c_ref_idx_is_separate_from_event_id(monkeypatch: pytest.MonkeyPatch, features) -> None:
+    monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
+    handler = MessageHandler()
+    envelope = await handler.convert(
+        "C2C_MESSAGE_CREATE",
+        {
+            "id": "event-id",
+            "author": {"user_openid": "user"},
+            "content": "hello",
+            "message_scene": {"ext": ["ref_msg_idx=wrong", "msg_idx=ref-1", "msg_idx=ref-2"]},
+        },
+        "qq",
+        features,
+    )
+
+    assert envelope is not None
+    assert envelope["metadata"]["qq_event_id"] == "event-id"
+    assert envelope["message_info"]["extra"]["qq_ref_idx"] == "ref-1"
+
+
+@pytest.mark.parametrize("message_scene", [None, {}, {"ext": "msg_idx=bad"}, {"ext": [None, "auth_token=x"]}])
+async def test_ref_idx_invalid_scene_extensions_become_empty(
+    monkeypatch: pytest.MonkeyPatch, features, message_scene: object
+) -> None:
+    monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
+    payload = {
+        "id": "event-id",
+        "author": {"user_openid": "user"},
+        "content": "hello",
+        "message_scene": message_scene,
+    }
+    envelope = await MessageHandler().convert("C2C_MESSAGE_CREATE", payload, "qq", features)
+    assert envelope is not None
+    assert envelope["message_info"]["extra"]["qq_ref_idx"] == ""
 
 
 async def test_c2c_alias_and_filters(monkeypatch: pytest.MonkeyPatch, features) -> None:
@@ -470,6 +507,103 @@ async def test_group_join_request_optional_fields_and_no_subscriber(
         "GROUP_JOIN_REQUEST", payload, "qq", features
     ) is None
     assert any("没有事件消费者，不会自动审批" in item for item in warnings)
+
+
+@pytest.mark.parametrize(
+    ("event_type", "event_name"),
+    [
+        ("GROUP_MEMBER_ADD", inbound_module.QQBOT_GROUP_MEMBER_ADD_EVENT),
+        ("GROUP_MEMBER_REMOVE", inbound_module.QQBOT_GROUP_MEMBER_REMOVE_EVENT),
+    ],
+)
+async def test_group_member_event_publishes_standard_event(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+    event_type: str,
+    event_name: str,
+) -> None:
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    bus.get_subscribers.return_value = [object()]
+    monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
+    payload = {
+        "timestamp": 123,
+        "group_openid": " group ",
+        "member_openid": " member ",
+        "user_openid": " user ",
+        "nested": {"value": "original"},
+    }
+
+    assert await MessageHandler().convert(event_type, payload, "qq", features) is None
+
+    bus.publish.assert_awaited_once()
+    published_name, params = bus.publish.await_args.args
+    assert published_name == event_name
+    assert params == {
+        "event_type": event_type,
+        "timestamp": 123,
+        "group_openid": "group",
+        "member_openid": "member",
+        "user_openid": "user",
+        "raw_event": payload,
+    }
+    assert params["raw_event"] is not payload
+    payload["nested"]["value"] = "changed"
+    assert params["raw_event"]["nested"]["value"] == "original"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"group_openid": " ", "member_openid": "member"},
+        {"group_openid": "group", "member_openid": None},
+    ],
+)
+async def test_group_member_event_rejects_invalid_required_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+    payload: dict,
+) -> None:
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    bus.get_subscribers.return_value = [object()]
+    monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
+
+    assert await MessageHandler().convert(
+        "GROUP_MEMBER_ADD", payload, "qq", features
+    ) is None
+    bus.publish.assert_not_awaited()
+
+
+@pytest.mark.parametrize("timestamp", [True, "123", None])
+async def test_group_member_event_normalizes_optional_fields_and_no_subscriber(
+    monkeypatch: pytest.MonkeyPatch,
+    features,
+    timestamp: object,
+) -> None:
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    bus.get_subscribers.return_value = []
+    warnings: list[str] = []
+    monkeypatch.setattr(inbound_module, "get_event_bus", lambda: bus)
+    monkeypatch.setattr(inbound_module.logger, "warning", warnings.append)
+
+    assert await MessageHandler().convert(
+        "GROUP_MEMBER_REMOVE",
+        {
+            "timestamp": timestamp,
+            "group_openid": "group",
+            "member_openid": "member",
+            "user_openid": 1,
+        },
+        "qq",
+        features,
+    ) is None
+    params = bus.publish.await_args.args[1]
+    assert params["timestamp"] == 0
+    assert params["user_openid"] == ""
+    assert any("不会自动执行业务动作" in item for item in warnings)
 
 
 async def test_interaction_without_subscribers_is_safe(

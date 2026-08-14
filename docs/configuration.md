@@ -31,6 +31,7 @@ http2 = true
 - `app_id` 和 `app_secret` 必须使用 QQ 开放平台分配的有效凭证。
 - `sandbox` 适合开发测试；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。
 - `33554432` 对应 `GROUP_AND_C2C_EVENT`，用于群聊消息和 C2C 私聊消息。
+- 群成员变更事件使用 `GROUP_MEMBER_EVENT (1 << 24)`；如需同时接收普通消息、群成员事件和 Interaction，应显式配置 `33554432 | 16777216 | 67108864 = 117440512`。默认值不会静默加入群成员 intent，避免未授权时鉴权失败。
 - callback 按钮还需要 `INTERACTION (1 << 26)`；两者组合为 `100663296`。插件不会自动修改 intents。
 - 当前实现只创建一个 Gateway，`shard_count` 固定为 `1`，不支持多分片。
 - `enabled = false` 时 Adapter 与公共 Service 均不会注册。

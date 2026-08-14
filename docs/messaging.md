@@ -24,6 +24,7 @@ QQ WebSocket Dispatch
 - `GROUP_MESSAGE_CREATE`：普通群消息，是否放行由群聊门控配置决定；
 - `INTERACTION_CREATE`：发布 `qqbot_adapter.interaction_create` EventBus 事件，不生成 `MessageEnvelope`，也不由 Adapter 自动 ACK；
 - `GROUP_JOIN_REQUEST`：发布 `qqbot_adapter.group_join_request` EventBus 事件，不生成 `MessageEnvelope`，也不由 Adapter 自动审批；
+- `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE`：需要 `GROUP_MEMBER_EVENT (1 << 24)`，分别发布 `qqbot_adapter.group_member_add` / `qqbot_adapter.group_member_remove`，不生成 `MessageEnvelope`，不自动欢迎、禁言或执行其他业务动作；
 - 好友添加、机器人进群等系统事件只记录日志。
 
 ### 出站
@@ -103,7 +104,43 @@ qqbot_adapter.group_join_request
 
 Adapter 的平台标识为 `qq`。若旧版本曾使用 `qqbot`，切换后框架会生成不同的会话 `stream_id`，既有会话历史不会自动迁移。多个 QQ Adapter 同时接入时，建议结合 `stream_adapter_affinity` 固定回复 Adapter。
 
-## 入站内容转换
+## 消息 ID 与引用索引
+
+QQ 的消息 ID 与引用索引是不同字段，Adapter 不会互相替代：
+
+- 入站事件 `d.id` 透传为 `metadata.qq_event_id`，用于被动回复的 `msg_id`。
+- 入站 `message_scene.ext[]` 中首个非空 `msg_idx=<value>` 写入 `message_info.extra.qq_ref_idx`，用于引用用户消息。
+- 外发 `/messages` 响应顶层 `id` 是平台消息 ID，用于撤回。
+- 外发响应 `ext_info.ref_idx` 是引用机器人已发送消息时使用的索引；缺失或格式异常时为空字符串。
+
+不能用入站 `d.id` 代替 `msg_idx`，也不能用外发顶层 `id` 代替 `ref_idx`。
+
+## 群成员事件出口
+
+接收 `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` 需要显式订阅 `GROUP_MEMBER_EVENT (1 << 24)`。默认 intents 仍只有 `GROUP_AND_C2C_EVENT (1 << 25)`，不会自动加入未授权 intent。
+
+事件分别发布为：
+
+```text
+qqbot_adapter.group_member_add
+qqbot_adapter.group_member_remove
+```
+
+固定参数为：
+
+```python
+{
+    "event_type": "GROUP_MEMBER_ADD" | "GROUP_MEMBER_REMOVE",
+    "timestamp": int,
+    "group_openid": str,
+    "member_openid": str,
+    "user_openid": str,
+    "raw_event": dict,
+}
+```
+
+`group_openid` 与 `member_openid` 无效时事件不会发布；`timestamp` 只接受非 bool 的整数，否则为 `0`；`user_openid` 缺失或类型异常时为空字符串。`raw_event` 是官方 payload 的深拷贝。Adapter 只开放标准化事件，不生成 `MessageEnvelope`，不自动欢迎、审批、禁言或执行其他群管理动作；没有消费者时仅记录告警。
+
 
 ### 文本、引用和 @
 

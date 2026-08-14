@@ -138,6 +138,20 @@ def _normalize_media_source(
     return source, False, None
 
 
+def _extract_sent_message_identifiers(response: Any) -> tuple[str, str]:
+    """提取外发响应中的撤回 ID 与引用索引。"""
+    if not isinstance(response, dict):
+        return "", ""
+    message_id = response.get("id")
+    normalized_message_id = message_id.strip() if isinstance(message_id, str) else ""
+    ext_info = response.get("ext_info")
+    if not isinstance(ext_info, dict):
+        return normalized_message_id, ""
+    ref_idx = ext_info.get("ref_idx")
+    normalized_ref_idx = ref_idx.strip() if isinstance(ref_idx, str) else ""
+    return normalized_message_id, normalized_ref_idx
+
+
 def _sanitize_proactive_error(e: Exception) -> str:
     """对外错误信息白名单过滤。
 
@@ -984,9 +998,11 @@ class SendHandler:
                 f"msg_type={msg_type} msg_seq={body.get('msg_seq', '')} length={len(text)}"
             )
             resp = await self._post_api(url, headers, body)
+            message_id, ref_idx = _extract_sent_message_identifiers(resp)
             return {
                 "success": True,
-                "message_id": resp.get("id", ""),
+                "message_id": message_id,
+                "ref_idx": ref_idx,
             }
         except Exception as e:
             logger.error("主动消息发送失败", exc_info=True)
@@ -1082,7 +1098,12 @@ class SendHandler:
                 f"msg_type={MSG_TYPE_MEDIA} msg_seq={send_body.get('msg_seq', '')}"
             )
             resp = await self._post_api(send_url, headers, send_body)
-            return {"success": True, "message_id": resp.get("id", "")}
+            message_id, ref_idx = _extract_sent_message_identifiers(resp)
+            return {
+                "success": True,
+                "message_id": message_id,
+                "ref_idx": ref_idx,
+            }
         except Exception as e:
             logger.error("主动图片发送失败", exc_info=True)
             return {"success": False, "error": _sanitize_proactive_error(e)}

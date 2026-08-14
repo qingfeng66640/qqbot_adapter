@@ -30,8 +30,56 @@ EVENT_GROUP_ADD_ROBOT = "GROUP_ADD_ROBOT"
 EVENT_GROUP_DEL_ROBOT = "GROUP_DEL_ROBOT"
 EVENT_INTERACTION_CREATE = "INTERACTION_CREATE"
 EVENT_GROUP_JOIN_REQUEST = "GROUP_JOIN_REQUEST"
+EVENT_GROUP_MEMBER_ADD = "GROUP_MEMBER_ADD"
+EVENT_GROUP_MEMBER_REMOVE = "GROUP_MEMBER_REMOVE"
 QQBOT_INTERACTION_CREATE_EVENT = "qqbot_adapter.interaction_create"
 QQBOT_GROUP_JOIN_REQUEST_EVENT = "qqbot_adapter.group_join_request"
+QQBOT_GROUP_MEMBER_ADD_EVENT = "qqbot_adapter.group_member_add"
+QQBOT_GROUP_MEMBER_REMOVE_EVENT = "qqbot_adapter.group_member_remove"
+
+
+def _extract_message_ref_idx(payload: dict[str, Any]) -> str:
+    """从消息场景扩展字段中提取当前消息的引用索引。"""
+    message_scene = payload.get("message_scene")
+    if not isinstance(message_scene, dict):
+        return ""
+    extensions = message_scene.get("ext")
+    if not isinstance(extensions, list):
+        return ""
+    for extension in extensions:
+        if not isinstance(extension, str) or not extension.startswith("msg_idx="):
+            continue
+        ref_idx = extension.removeprefix("msg_idx=").strip()
+        if ref_idx:
+            return ref_idx
+    return ""
+
+
+def _normalize_group_member_event(
+    payload: dict[str, Any],
+    event_type: str,
+) -> dict[str, Any] | None:
+    """标准化 QQ 群成员变更事件。"""
+    group_openid = payload.get("group_openid")
+    member_openid = payload.get("member_openid")
+    if not isinstance(group_openid, str) or not group_openid.strip():
+        return None
+    if not isinstance(member_openid, str) or not member_openid.strip():
+        return None
+    timestamp = payload.get("timestamp", 0)
+    if isinstance(timestamp, bool) or not isinstance(timestamp, int):
+        timestamp = 0
+    user_openid = payload.get("user_openid", "")
+    if not isinstance(user_openid, str):
+        user_openid = ""
+    return {
+        "event_type": event_type,
+        "timestamp": timestamp,
+        "group_openid": group_openid.strip(),
+        "member_openid": member_openid.strip(),
+        "user_openid": user_openid.strip(),
+        "raw_event": copy.deepcopy(payload),
+    }
 
 
 class MessageHandler:
@@ -107,6 +155,9 @@ class MessageHandler:
             return None
         elif t == EVENT_GROUP_JOIN_REQUEST:
             await self._handle_group_join_request(d, features_config)
+            return None
+        elif t in (EVENT_GROUP_MEMBER_ADD, EVENT_GROUP_MEMBER_REMOVE):
+            await self._handle_group_member_event(t, d, features_config)
             return None
         elif t in (EVENT_FRIEND_ADD, EVENT_GROUP_ADD_ROBOT):
             logger.info(f"收到系统事件: {t}")
@@ -285,6 +336,8 @@ class MessageHandler:
             builder.raw_segment(seg)
 
         envelope = builder.build()
+        message_info = envelope["message_info"]
+        message_info.setdefault("extra", {})["qq_ref_idx"] = _extract_message_ref_idx(d)
 
         # 存储原始数据用于被动回复
         if "metadata" not in envelope:
@@ -372,7 +425,9 @@ class MessageHandler:
 
         envelope = builder.build()
         message_info = envelope["message_info"]
-        message_info.setdefault("extra", {})["bot_was_mentioned"] = bot_was_mentioned
+        extra = message_info.setdefault("extra", {})
+        extra["bot_was_mentioned"] = bot_was_mentioned
+        extra["qq_ref_idx"] = _extract_message_ref_idx(d)
 
         # 存储原始数据用于被动回复
         if "metadata" not in envelope:
@@ -630,6 +685,36 @@ class MessageHandler:
             return "skip"
 
         return "pass"
+
+    async def _handle_group_member_event(
+        self,
+        event_type: str,
+        d: dict[str, Any],
+        features_config: Any,
+    ) -> None:
+        """将群成员加入或退出事件标准化后发布给业务插件。"""
+        self._maybe_log_payload(d, event_type, features_config)
+        params = _normalize_group_member_event(d, event_type)
+        if params is None:
+            logger.warning(f"收到 {event_type} 但缺少有效群或成员 OpenID，已跳过发布")
+            return
+
+        event_name = (
+            QQBOT_GROUP_MEMBER_ADD_EVENT
+            if event_type == EVENT_GROUP_MEMBER_ADD
+            else QQBOT_GROUP_MEMBER_REMOVE_EVENT
+        )
+        bus = get_event_bus()
+        if not bus.get_subscribers(event_name):
+            logger.warning(
+                f"收到 {event_type} 但没有事件消费者，不会自动执行业务动作: "
+                f"group={params['group_openid']} member={params['member_openid']}"
+            )
+        await bus.publish(event_name, params)
+        logger.info(
+            f"已发布 {event_type}: group={params['group_openid']} "
+            f"member={params['member_openid']}"
+        )
 
     async def _handle_group_join_request(
         self,

@@ -28,6 +28,7 @@
 - 提供跨插件 `QQBotService`：主动发送、已知用户查询、状态查询和实验性 C2C 流式能力。
 - 将 `INTERACTION_CREATE` 标准化后发布为 `qqbot_adapter.interaction_create`，不生成普通消息、不自动 ACK。
 - 将 `GROUP_JOIN_REQUEST` 标准化后发布为 `qqbot_adapter.group_join_request`，不生成普通消息、不自动审批。
+- 将 `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` 标准化后发布为独立 EventBus 事件，不生成普通消息、不自动执行业务动作。
 - 所有组件共享一个 `httpx.AsyncClient`，支持 keep-alive、HTTP/2 和网络错误重试。
 
 ## 快速开始

@@ -23,9 +23,12 @@ def make_gateway(*, intents: int = 1 << 25, env: str = "sandbox") -> GatewayConn
 
 
 def test_intent_description_and_fallback_order() -> None:
-    intents = (1 << 1) | (1 << 25)
-    assert "GUILD_MEMBERS" in gateway_module._describe_intents(intents)
-    assert gateway_module._compute_fallback_intents(intents) == 1 << 25
+    intents = (1 << 1) | (1 << 24) | (1 << 25)
+    description = gateway_module._describe_intents(intents)
+    assert "GUILD_MEMBERS" in description
+    assert "GROUP_MEMBER_EVENT" in description
+    assert gateway_module._compute_fallback_intents(intents) == (1 << 24) | (1 << 25)
+    assert gateway_module._compute_fallback_intents((1 << 24) | (1 << 25)) == 1 << 25
     assert gateway_module._compute_fallback_intents(1 << 26) == 1 << 26
 
 
@@ -174,6 +177,13 @@ async def test_send_identify_and_resume(fake_ws) -> None:
     assert identify["op"] == 2
     assert identify["d"]["token"] == "QQBot token"
     assert identify["d"]["shard"] == [0, 1]
+    assert identify["d"]["intents"] == 1 << 25
+
+    combined = make_gateway(intents=(1 << 24) | (1 << 25))
+    combined._ws = fake_ws
+    await combined._send_identify()
+    combined_identify = json.loads(fake_ws.sent[-1])
+    assert combined_identify["d"]["intents"] == (1 << 24) | (1 << 25)
 
     gateway._session_id = "session"
     gateway._last_seq = 8

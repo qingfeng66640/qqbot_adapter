@@ -63,6 +63,7 @@ INTENT_BIT_MAP: dict[int, str] = {
     1 << 1: "GUILD_MEMBERS",
     1 << 9: "GUILD_MESSAGES",
     1 << 12: "DIRECT_MESSAGE",
+    1 << 24: "GROUP_MEMBER_EVENT",
     1 << 25: "GROUP_AND_C2C_EVENT",
     1 << 26: "INTERACTION",
     1 << 27: "MESSAGE_AUDIT",
@@ -77,6 +78,7 @@ INTENT_FALLBACK_ORDER: tuple[int, ...] = (
     1 << 9,   # GUILD_MESSAGES (私域)
     1 << 30,  # PUBLIC_GUILD_MESSAGES (公域)
     1 << 12,  # DIRECT_MESSAGE
+    1 << 24,  # GROUP_MEMBER_EVENT
     1 << 25,  # GROUP_AND_C2C_EVENT
     1 << 0,   # GUILDS
 )
