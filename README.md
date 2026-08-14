@@ -31,6 +31,12 @@
 - 将 `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` 标准化后发布为独立 EventBus 事件，不生成普通消息、不自动执行业务动作。
 - 所有组件共享一个 `httpx.AsyncClient`，支持 keep-alive、HTTP/2 和网络错误重试。
 
+## 1.7 新增功能
+
+- 入站消息现保留 QQ 提供的 `msg_idx` 引用索引；主动发送同时返回平台消息 ID 与 `ref_idx`，便于后续正确引用和撤回。
+- 可按需启用 `GROUP_MEMBER_EVENT`，将入群和退群变更发布为独立 EventBus 事件。
+- 配置指南新增完整 Gateway Intents 位表、常用组合、QQ 平台授权和鉴权降级边界说明。
+
 ## 快速开始
 
 ### 1. 获取凭证
@@ -202,6 +208,12 @@ qqbot_adapter/
 - Neo-MoFox Core >= `1.2.0-rc`
 
 ## 更新内容
+
+### 1.7.0
+
+- 增加 `msg_idx` / `ref_idx` 全链路支持：入站消息写入 `Message.extra["qq_ref_idx"]`，外发响应分别返回撤回所用的平台消息 ID 与引用索引。
+- 增加 `GROUP_MEMBER_EVENT (1 << 24)` 支持，`GROUP_MEMBER_ADD` 和 `GROUP_MEMBER_REMOVE` 分别发布为 `qqbot_adapter.group_member_add`、`qqbot_adapter.group_member_remove`；默认 intents 保持 `GROUP_AND_C2C_EVENT`。
+- 补充 Gateway Intents 的完整 bit 对照、组合值和授权边界，并恢复消息协议文档的入站内容章节结构。
 
 ### 1.6.2
 
