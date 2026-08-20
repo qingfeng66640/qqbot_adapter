@@ -267,6 +267,39 @@ async def test_image_upload_normalizes_base64_prefixes(
     }
 
 
+async def test_voice_upload_strips_internal_base64_prefix(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(
+        side_effect=[{"file_info": "voice-info"}, {"id": "voice-message"}]
+    )  # type: ignore[method-assign]
+
+    success = await handler._send_media_message(
+        {}, "user", "u", "base64|UklGRiQJAQBXQVZF", 3, "", "", False
+    )
+
+    assert success is True
+    upload_body = handler._post_api.await_args_list[0].args[2]
+    assert upload_body["file_type"] == 3
+    assert upload_body["file_data"] == "UklGRiQJAQBXQVZF"
+
+
+async def test_envelope_fails_when_voice_upload_fails(token_provider) -> None:
+    handler = make_handler(token_provider)
+    handler._post_api = AsyncMock(
+        side_effect=[{}, RuntimeError("voice upload failed")]
+    )  # type: ignore[method-assign]
+    envelope = {
+        "message_info": {"user_info": {"user_id": "u"}},
+        "message_segment": [
+            {"type": "text", "data": "hello"},
+            {"type": "voice", "data": "base64|UklGRiQJAQBXQVZF"},
+        ],
+        "metadata": {},
+    }
+
+    assert await handler.send(envelope) is False
+
+
 async def test_emoji_segment_sends_as_image(token_provider) -> None:
     handler = make_handler(token_provider)
     handler._post_api = AsyncMock(

@@ -20,7 +20,7 @@ import httpx
 from mofox_wire import CoreSink, MessageEnvelope
 
 from src.app.plugin_system.api.log_api import get_logger
-from src.core.components.base import BaseAdapter, BasePlugin
+from src.core.components.base import BaseAdapter, BasePlugin, PlatformSendResult
 from src.core.components.loader import register_plugin
 from src.kernel.concurrency import TaskInfo, get_task_manager
 
@@ -270,23 +270,31 @@ class QQBotAdapter(BaseAdapter):
             account_id="default",
         )
 
-    async def _send_platform_message(self, envelope: MessageEnvelope) -> None:  # type: ignore[override]
-        """将 MessageEnvelope 发送到 QQ 平台。
+    async def _send_platform_message(self, envelope: MessageEnvelope) -> PlatformSendResult:  # type: ignore[override]
+        """将 MessageEnvelope 发送到 QQ 平台并返回平台结果。
 
         通过 QQ REST API 发送消息。
         由于未使用自动传输，必须重写此方法。
 
         Args:
             envelope: 要发送的消息信封
+
+        Returns:
+            PlatformSendResult: QQ 出站发送结果
         """
         if not self._send_handler:
             logger.error("发送处理器未初始化，无法发送消息")
-            return
+            return PlatformSendResult(success=False, error="发送处理器未初始化")
 
         try:
-            await self._send_handler.send(envelope)
+            success = await self._send_handler.send(envelope)
         except Exception:
             logger.error("发送 QQ 消息失败", exc_info=True)
+            return PlatformSendResult(success=False, error="QQ 消息发送失败")
+
+        if not success:
+            return PlatformSendResult(success=False, error="QQ 消息发送失败")
+        return PlatformSendResult(success=True)
 
     async def health_check(self) -> bool:
         """自定义健康检查：检查网关连接状态。

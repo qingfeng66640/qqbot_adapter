@@ -133,6 +133,11 @@ def _normalize_media_source(
     if file_type == FILE_TYPE_IMAGE:
         payload, error = _normalize_inline_image(source)
         return payload, False, error
+    if source.startswith("base64|"):
+        payload = source.removeprefix("base64|").strip()
+        if not payload:
+            return None, False, "媒体 base64 数据为空"
+        return payload, False, None
     if parsed.scheme:
         return None, False, "媒体地址协议不支持"
     return source, False, None
@@ -370,16 +375,20 @@ class SendHandler:
             delay = max(0.1, delay * factor)
         return delay
 
-    async def send(self, envelope: MessageEnvelope) -> None:
-        """发送 MessageEnvelope 到 QQ 平台。
+    async def send(self, envelope: MessageEnvelope) -> bool:
+        """发送 MessageEnvelope 到 QQ 平台并返回整体结果。
 
         Args:
             envelope: 要发送的消息信封
+
+        Returns:
+            bool: Envelope 中所有实际发送动作是否成功
         """
         try:
-            await self._send_message(envelope)
+            return await self._send_message(envelope)
         except Exception:
             logger.error("发送 QQ 消息失败", exc_info=True)
+            return False
 
     async def send_stream(
         self,
@@ -431,20 +440,13 @@ class SendHandler:
 
         return {"success": True, "controller": sc, "error": None}
 
-    async def _send_message(self, envelope: MessageEnvelope) -> None:
-        """核心发送逻辑。
-
-        处理策略：
-        1. 先发送文本内容（如有）
-        2. 逐个发送富媒体附件（图片/视频/语音/文件）
-        """
+    async def _send_message(self, envelope: MessageEnvelope) -> bool:
+        """核心发送逻辑并聚合文本与媒体发送结果。"""
         message_segment = envelope.get("message_segment", [])
         message_info = envelope.get("message_info", {})
         metadata: dict[str, Any] = envelope.get("metadata", {}) or {}
 
         segments = message_segment if isinstance(message_segment, list) else [message_segment]
-
-        # 判断目标（群聊 vs 单聊）
         group_info = message_info.get("group_info")
         user_info = message_info.get("user_info")
 
@@ -453,25 +455,21 @@ class SendHandler:
             target_id = metadata.get("qq_group_openid", "") or group_info.get("group_id", "")
             if not target_id:
                 logger.error("群聊消息缺少 group_openid")
-                return
+                return False
         elif user_info:
             target_type = "user"
             target_id = metadata.get("qq_user_openid", "") or user_info.get("user_id", "")
             if not target_id:
                 logger.error("单聊消息缺少 user_openid")
-                return
+                return False
         else:
             logger.error("消息缺少目标信息（group_info 或 user_info），无法发送")
-            return
+            return False
 
-        # 提取文本，并仅在群聊中将 at 段渲染为 QQ 官方标签
         text_content = self._render_text_segments(
             segments,
             render_mentions=target_type == "group",
         )
-
-        # 提取 msg_id 用于被动回复。概率只在整条 Envelope 内决定一次；
-        # 时间窗口与回复次数在每个最终消息请求前即时复核。
         msg_id = metadata.get("qq_event_id", "")
         qq_timestamp = metadata.get("qq_timestamp", "")
         passive_reply_selected = self._should_use_passive_reply(msg_id, bool(msg_id))
@@ -481,20 +479,18 @@ class SendHandler:
             "Authorization": f"QQBot {token}",
             "Content-Type": "application/json",
         }
+        success = True
 
-        # 1. 发送文本
         if text_content:
-            await self._send_text_message(
-                headers,
-                target_type,
-                target_id,
-                text_content,
-                msg_id,
-                qq_timestamp,
-                passive_reply_selected,
-            )
+            try:
+                success = await self._send_text_message(
+                    headers, target_type, target_id, text_content, msg_id,
+                    qq_timestamp, passive_reply_selected,
+                ) and success
+            except Exception:
+                logger.error("发送文本消息失败", exc_info=True)
+                success = False
 
-        # 2. 发送富媒体附件
         for seg in segments:
             seg_type = seg.get("type", "")
             if seg_type not in _SEGMENT_FILE_TYPE_MAP:
@@ -502,22 +498,21 @@ class SendHandler:
 
             file_type = _SEGMENT_FILE_TYPE_MAP[seg_type]
             media_data = seg.get("data", "")
-
-            # 群聊不支持发送文件 (file_type=4)
             if file_type == FILE_TYPE_FILE and target_type == "group":
                 logger.warning("群聊暂不支持发送文件（QQ 官方限制）")
                 continue
 
-            await self._send_media_message(
-                headers,
-                target_type,
-                target_id,
-                media_data,
-                file_type,
-                msg_id,
-                qq_timestamp,
-                passive_reply_selected,
-            )
+            try:
+                media_success = await self._send_media_message(
+                    headers, target_type, target_id, media_data, file_type,
+                    msg_id, qq_timestamp, passive_reply_selected,
+                )
+            except Exception:
+                logger.error(f"发送富媒体失败 (file_type={file_type})", exc_info=True)
+                media_success = False
+            success = media_success and success
+
+        return success
 
     async def _send_text_message(
         self,
@@ -528,20 +523,10 @@ class SendHandler:
         msg_id: str,
         qq_timestamp: str,
         passive_reply_selected: bool,
-    ) -> None:
-        """发送文本消息到 QQ。
-
-        Args:
-            headers: HTTP 请求头
-            target_type: 目标类型 "group" 或 "user"
-            target_id: group_openid 或 user_openid
-            content: 文本内容
-            msg_id: 原始消息 ID（用于被动回复）
-            qq_timestamp: 原始消息时间戳
-            passive_reply_selected: 当前 Envelope 是否选择被动回复模式
-        """
+    ) -> bool:
+        """发送文本消息到 QQ 并返回发送结果。"""
         if not content:
-            return
+            return True
 
         if target_type == "group":
             url = f"{self._base_url}/v2/groups/{target_id}/messages"
@@ -560,8 +545,7 @@ class SendHandler:
                 f"msg_type={msg_type} msg_seq={msg_seq} length={len(content)}"
             )
             await self._post_api(url, headers, body)
-            return
-
+            return True
         async with self._passive_reply_lock(target_type, target_id, msg_id):
             if self._should_attach_msg_id(
                 target_type,
@@ -577,13 +561,14 @@ class SendHandler:
                 )
                 await self._post_api(url, headers, body)
                 self._reply_limiter.record(target_type, target_id, msg_id)
-                return
+                return True
 
             logger.info(
                 f"使用主动消息发送{target_label}{mode}消息到 {target_id} "
                 f"msg_type={msg_type} msg_seq={msg_seq} length={len(content)}"
             )
             await self._post_api(url, headers, body)
+            return True
 
     async def _send_media_message(
         self,
@@ -595,26 +580,12 @@ class SendHandler:
         msg_id: str,
         qq_timestamp: str,
         passive_reply_selected: bool,
-    ) -> None:
-        """发送富媒体消息（图片/视频/语音/文件）到 QQ。
-
-        上传 → 获取 file_info → 发送 msg_type=7 媒体消息。
-        推荐模式: srv_send_msg=false，先上传再通过 media 字段发送。
-
-        Args:
-            headers: HTTP 请求头
-            target_type: 目标类型 "group" 或 "user"
-            target_id: group_openid 或 user_openid
-            media_data: 媒体数据。str = URL 或 base64；dict = {url, filename, size} 结构
-            file_type: 1=图片, 2=视频, 3=语音, 4=文件
-            msg_id: 原始消息 ID（用于被动回复）
-            qq_timestamp: 原始消息时间戳
-            passive_reply_selected: 当前 Envelope 是否选择被动回复模式
-        """
+    ) -> bool:
+        """发送富媒体消息并返回发送结果。"""
         media_source, is_url, source_error = _normalize_media_source(media_data, file_type)
         if source_error or media_source is None:
             logger.error(f"媒体数据无效: {source_error or '未知错误'}")
-            return
+            return False
 
         # 步骤 1：上传媒体
         if target_type == "group":
@@ -631,7 +602,7 @@ class SendHandler:
         # 外部 URL 需要 SSRF 检查（DNS 解析已异步化）
         if is_url and await is_private_url(media_source):
             logger.warning(f"SSRF 检查阻止上传: {media_source[:100]}")
-            return
+            return False
 
         upload_body: dict[str, Any] = {
             "file_type": file_type,
@@ -658,7 +629,7 @@ class SendHandler:
                     qq_timestamp,
                     passive_reply_selected,
                 )
-            return
+            return False
 
         file_info = upload_resp.get("file_info", "") if isinstance(upload_resp, dict) else ""
 
@@ -666,7 +637,7 @@ class SendHandler:
             code_val = upload_resp.get("code", "") if isinstance(upload_resp, dict) else ""
             msg_val = str(upload_resp.get("message", ""))[:120] if isinstance(upload_resp, dict) else ""
             logger.error(f"上传媒体失败，响应中没有有效 file_info: code={code_val} message={msg_val}")
-            return
+            return False
 
         # 步骤 2：发送 media 消息 (msg_type=7)
         if target_type == "group":
@@ -688,7 +659,7 @@ class SendHandler:
                 f"msg_seq={send_body.get('msg_seq', '')} file_type={file_type} passive=False"
             )
             await self._post_api(send_url, headers, send_body)
-            return
+            return True
 
         async with self._passive_reply_lock(target_type, target_id, msg_id):
             can_passive_reply = self._should_attach_msg_id(
@@ -709,6 +680,7 @@ class SendHandler:
             await self._post_api(send_url, headers, send_body)
             if can_passive_reply:
                 self._reply_limiter.record(target_type, target_id, msg_id)
+            return True
 
     async def _post_api(
         self,
