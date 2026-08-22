@@ -209,20 +209,20 @@ qqbot_adapter/
 
 ## 更新内容
 
+### 1.7.1
+
+- 修复单聊语音上传：将 Core 内部的 `base64|...` 标记转换为 QQ `/files` API 所需的纯 Base64，避免 WAV 语音因请求数据格式错误返回 `40011000`。
+- 修复发送状态反馈：媒体上传或最终发送失败时返回失败结果，避免 Core 将失败语音写入发送历史并记录为“消息发送成功”。
+- 保持生产出站请求体调试日志默认关闭，避免完整音频 Base64 进入日志。
+
 ### 1.7.0
 
 - 增加 `msg_idx` / `ref_idx` 全链路支持：入站消息写入 `Message.extra["qq_ref_idx"]`，外发响应分别返回撤回所用的平台消息 ID 与引用索引。
 - 增加 `GROUP_MEMBER_EVENT (1 << 24)` 支持，`GROUP_MEMBER_ADD` 和 `GROUP_MEMBER_REMOVE` 分别发布为 `qqbot_adapter.group_member_add`、`qqbot_adapter.group_member_remove`；默认 intents 保持 `GROUP_AND_C2C_EVENT`。
 - 补充 Gateway Intents 的完整 bit 对照、组合值和授权边界，并恢复消息协议文档的入站内容章节结构。
 
-### 1.6.2
-
-- 修复 GIF、PNG、JPG 图片表情包的出站发送：`emoji` 段现按 QQ 图片富媒体（`file_type=1`）完成上传与发送。
-- 支持裸 base64、`base64|...` 和 `data:image/{gif,jpeg,png};base64,...` 图片输入，并在上传前校验编码、实际文件签名和大小。
-- 上传响应缺少有效 `file_info` 时停止发送，避免生成无效的 `msg_type=7` 媒体消息。
-
 ---
 
 **作者**：qf
-**版本**：1.6.2
+**版本**：1.7.1
 **许可证**：GPL-3.0
