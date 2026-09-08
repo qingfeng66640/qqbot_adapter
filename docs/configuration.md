@@ -32,13 +32,14 @@ http2 = true
 - `sandbox` 适合开发测试；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。
 - `33554432` 对应 `GROUP_AND_C2C_EVENT`，用于群聊消息和 C2C 私聊消息。
 - 群成员变更事件使用 `GROUP_MEMBER_EVENT (1 << 24)`；如需同时接收普通消息、群成员事件和 Interaction，应显式配置 `33554432 | 16777216 | 67108864 = 117440512`。默认值不会静默加入群成员 intent，避免未授权时鉴权失败。
+- `features.media_upload_mode` 控制富媒体上传路径（见下方"媒体上传模式"）。
 - callback 按钮还需要 `INTERACTION (1 << 26)`；两者组合为 `100663296`。插件不会自动修改 intents。
 - 当前实现只创建一个 Gateway，`shard_count` 固定为 `1`，不支持多分片。
 - `enabled = false` 时 Adapter 与公共 Service 均不会注册。
 
 插件不会额外保存 AppSecret 明文副本。旧版本若曾生成 `data/credentials/*.json`，请确认不再需要后手动安全删除。
 
-`33554432` 还包含 `GROUP_JOIN_REQUEST`。接收该事件不需要额外启用 `INTERACTION`，但 Bot 必须是目标群管理员。Adapter 只发布 `qqbot_adapter.group_join_request`，不会自动审批。
+`GROUP_JOIN_REQUEST`（加群申请）归属于 `GROUP_MEMBER_EVENT (1 << 24)`，不包含在默认值 `33554432` 中。接收该事件需要将 intents 配置为包含 `1 << 24`，且 Bot 必须是目标群管理员。Adapter 只发布 `qqbot_adapter.group_join_request`，不会自动审批。
 
 ## Gateway Intents
 
@@ -50,8 +51,8 @@ http2 = true
 | `1 << 1` | `GUILD_MEMBERS` | `2` | 频道成员事件；Gateway 可识别并参与降级探测 |
 | `1 << 9` | `GUILD_MESSAGES` | `512` | 私域频道消息；Gateway 可识别并参与降级探测 |
 | `1 << 12` | `DIRECT_MESSAGE` | `4096` | 频道私信；Gateway 可识别并参与降级探测 |
-| `1 << 24` | `GROUP_MEMBER_EVENT` | `16777216` | `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` |
-| `1 << 25` | `GROUP_AND_C2C_EVENT` | `33554432` | QQ 群聊、C2C、入群申请等事件；默认值 |
+| `1 << 24` | `GROUP_MEMBER_EVENT` | `16777216` | `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` / `GROUP_JOIN_REQUEST` |
+| `1 << 25` | `GROUP_AND_C2C_EVENT` | `33554432` | QQ 群聊、C2C 等事件；默认值 |
 | `1 << 26` | `INTERACTION` | `67108864` | `INTERACTION_CREATE`，用于 callback 按钮等交互 |
 | `1 << 27` | `MESSAGE_AUDIT` | `134217728` | 消息审核事件；Gateway 可识别该位 |
 | `1 << 28` | `FORUMS_EVENT` | `268435456` | 论坛事件；Gateway 可识别该位 |
@@ -172,6 +173,26 @@ streaming_update_interval_ms = 500
 - `streaming_update_interval_ms` 范围为 `300`～`3000` 毫秒，表示每段更新刷新的最小间隔，不是逐字间隔。
 - 所有流式会话共享 `/stream_messages` 50 QPS 保护；该限制不作用于普通消息和 `input_notify`。
 - `start_streaming()` 返回的 Controller 当前属于实验性接口，详见 [Service API](service-api.md#实验性流式接口)。
+
+## 媒体上传模式
+
+```toml
+[features]
+media_upload_mode = "chunked" # chunked / url / legacy
+```
+
+QQ 官方 `/v2/groups|users/{openid}/files` 接口只文档化了两种上传方式：`url` 平台代下载与 `upload_id` 分片上传合并。`file_data` 直传不在官方文档中，随时可能失效。
+
+| 模式 | URL 媒体 | 内联 Base64 媒体（Core `base64|` 数据） |
+| --- | --- | --- |
+| `chunked`（默认） | 官方 `url` 直传 | 落盘临时文件 → 分片上传（官方推荐路径） |
+| `url` | 官方 `url` 直传 | 落盘临时文件 → 分片上传（与 chunked 相同） |
+| `legacy` | 官方 `url` 直传 | `file_data` 直传（未文档化，仅作兼容回退） |
+
+- URL 上传要求媒体地址公网可访问（QQ 服务器自行下载）；插件在发送前仍执行 SSRF 检查，内网地址会被拦截。
+- URL 媒体上传失败时，Adapter 会发送 `📎 {url}` 文本链接兜底；Base64 媒体失败没有可兜底的链接，直接返回发送失败。
+- `chunked` / `url` 模式下，Base64 媒体先写入系统临时目录再分片上传，上传结束后立即删除临时文件；图片仍受 GIF/JPEG/PNG 格式与 20MB 校验，语音/视频/文件受分片上传内部大小限制（30MB/100MB/50MB）。
+- `legacy` 仅建议在分片上传路径出现服务端异常时临时启用，长期应保持在 `chunked`。
 
 ## 被动回复概率
 

@@ -5,7 +5,9 @@ import asyncio
 import base64
 import binascii
 import html
+import os
 import random
+import tempfile
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -17,7 +19,10 @@ from mofox_wire import MessageEnvelope
 
 from src.app.plugin_system.api.log_api import get_logger
 
-from ..messaging.chunked_upload import chunked_upload
+from ..messaging.chunked_upload import (
+    UploadDailyLimitExceededError,
+    chunked_upload,
+)
 from ..messaging.streaming import StreamMessagesRateLimiter, StreamingController
 from ..ssrf_guard import is_private_url
 
@@ -294,6 +299,7 @@ class SendHandler:
         retry_backoff_max: float = 10.0,
         retry_jitter: float = 0.3,
         markdown_support: bool = False,
+        media_upload_mode: str = "chunked",
         enable_passive_reply_probability: bool = False,
         passive_reply_rate: float = 1.0,
         debug_log_outbound_payload: bool = False,
@@ -313,6 +319,7 @@ class SendHandler:
         self._retry_backoff_max = retry_backoff_max
         self._retry_jitter = retry_jitter
         self._markdown_support = markdown_support
+        self._media_upload_mode = media_upload_mode
         self._enable_passive_reply_probability = enable_passive_reply_probability
         self._passive_reply_rate = max(0.0, min(1.0, passive_reply_rate))
         self._debug_log_outbound_payload = debug_log_outbound_payload
@@ -570,6 +577,75 @@ class SendHandler:
             await self._post_api(url, headers, body)
             return True
 
+    # 分片上传临时文件扩展名：按 file_type 提供合理默认，
+    # QQ 平台以内容嗅探为主，扩展名用于 file_name 字段兜底
+    _CHUNKED_TEMP_SUFFIX: dict[int, str] = {
+        FILE_TYPE_IMAGE: ".png",
+        FILE_TYPE_VIDEO: ".mp4",
+        FILE_TYPE_VOICE: ".wav",
+        FILE_TYPE_FILE: ".bin",
+    }
+
+    async def _upload_inline_base64_chunked(
+        self,
+        target_type: str,
+        target_id: str,
+        base64_payload: str,
+        file_type: int,
+    ) -> dict[str, Any] | None:
+        """将内联 Base64 媒体落盘为临时文件后走分片上传。
+
+        官方 /files 接口只文档化了 url 与 upload_id 两种上传方式，
+        file_data 直传属未文档化行为；此方法把 Core 传来的 Base64 数据
+        转换为官方推荐的分片上传路径。
+
+        Args:
+            target_type: "group" 或 "user"
+            target_id: group_openid 或 user_openid
+            base64_payload: 已经过 _normalize_media_source 校验的纯 Base64
+            file_type: 1=图片, 2=视频, 3=语音, 4=文件
+
+        Returns:
+            上传响应 dict（含 file_info）；失败返回 None
+        """
+        suffix = self._CHUNKED_TEMP_SUFFIX.get(file_type, ".bin")
+        tmp_path: str | None = None
+        try:
+            data = base64.b64decode(base64_payload)
+            fd, tmp_path = tempfile.mkstemp(prefix="qqbot_media_", suffix=suffix)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+
+            logger.info(
+                f"内联媒体走分片上传 file_type={file_type} "
+                f"size={len(data)} target={target_type}:{target_id}"
+            )
+            return await chunked_upload(
+                base_url=self._base_url,
+                token_provider=self._token_provider.ensure_token,
+                target_type=target_type,
+                target_id=target_id,
+                file_path=tmp_path,
+                file_type=file_type,
+                http_client=self._http_client,
+            )
+        except UploadDailyLimitExceededError as e:
+            logger.error(f"分片上传失败：超过每日文件容量上限 (size={e.file_size})")
+            return None
+        except Exception:
+            logger.error("分片上传失败", exc_info=True)
+            return None
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    logger.warning(f"临时媒体文件清理失败: {tmp_path}")
+
+    def _use_chunked_for_inline(self) -> bool:
+        """内联 Base64 媒体是否走分片上传（legacy 之外的 mode 均走）。"""
+        return self._media_upload_mode != "legacy"
+
     async def _send_media_message(
         self,
         headers: dict[str, str],
@@ -603,6 +679,31 @@ class SendHandler:
         if is_url and await is_private_url(media_source):
             logger.warning(f"SSRF 检查阻止上传: {media_source[:100]}")
             return False
+
+        # 内联 Base64 非 legacy 模式走分片上传（官方文档化路径）
+        if not is_url and self._use_chunked_for_inline():
+            chunked_resp = await self._upload_inline_base64_chunked(
+                target_type,
+                target_id,
+                media_source,
+                file_type,
+            )
+            if not isinstance(chunked_resp, dict):
+                return False
+            file_info = chunked_resp.get("file_info", "")
+            if not isinstance(file_info, str) or not file_info.strip():
+                logger.error("分片上传响应中没有有效 file_info")
+                return False
+            return await self._send_media_after_upload(
+                headers,
+                target_type,
+                target_id,
+                file_info,
+                file_type,
+                msg_id,
+                qq_timestamp,
+                passive_reply_selected,
+            )
 
         upload_body: dict[str, Any] = {
             "file_type": file_type,
@@ -638,6 +739,31 @@ class SendHandler:
             msg_val = str(upload_resp.get("message", ""))[:120] if isinstance(upload_resp, dict) else ""
             logger.error(f"上传媒体失败，响应中没有有效 file_info: code={code_val} message={msg_val}")
             return False
+
+        return await self._send_media_after_upload(
+            headers,
+            target_type,
+            target_id,
+            file_info,
+            file_type,
+            msg_id,
+            qq_timestamp,
+            passive_reply_selected,
+        )
+
+    async def _send_media_after_upload(
+        self,
+        headers: dict[str, str],
+        target_type: str,
+        target_id: str,
+        file_info: str,
+        file_type: int,
+        msg_id: str,
+        qq_timestamp: str,
+        passive_reply_selected: bool,
+    ) -> bool:
+        """上传成功后发送 media 消息 (msg_type=7) 并处理被动回复。"""
+        target_label = "群聊" if target_type == "group" else "单聊"
 
         # 步骤 2：发送 media 消息 (msg_type=7)
         if target_type == "group":
@@ -1029,17 +1155,32 @@ class SendHandler:
                 f"准备主动上传图片 target_type={target_type} target_id={target_id} "
                 f"source={'url' if is_url else 'base64'}"
             )
-            upload_body: dict[str, Any] = {
-                "file_type": FILE_TYPE_IMAGE,
-                "srv_send_msg": False,
-            }
-            if is_base64:
-                upload_body["file_data"] = image_source
-            else:
-                upload_body["url"] = image_source
 
-            upload_resp = await self._post_api(upload_url, headers, upload_body)
-            file_info = upload_resp.get("file_info", "") if isinstance(upload_resp, dict) else ""
+            if is_base64 and self._use_chunked_for_inline():
+                chunked_resp = await self._upload_inline_base64_chunked(
+                    target_type,
+                    target_id,
+                    image_source,
+                    FILE_TYPE_IMAGE,
+                )
+                if not isinstance(chunked_resp, dict):
+                    return {"success": False, "error": "媒体上传失败"}
+                file_info = chunked_resp.get("file_info", "")
+                if not isinstance(file_info, str) or not file_info.strip():
+                    logger.error("主动图片分片上传响应缺少有效 file_info")
+                    return {"success": False, "error": "媒体上传失败"}
+            else:
+                upload_body: dict[str, Any] = {
+                    "file_type": FILE_TYPE_IMAGE,
+                    "srv_send_msg": False,
+                }
+                if is_base64:
+                    upload_body["file_data"] = image_source
+                else:
+                    upload_body["url"] = image_source
+
+                upload_resp = await self._post_api(upload_url, headers, upload_body)
+                file_info = upload_resp.get("file_info", "") if isinstance(upload_resp, dict) else ""
             if not isinstance(file_info, str) or not file_info.strip():
                 logger.error(
                     "主动图片发送失败：响应缺少有效 file_info, "

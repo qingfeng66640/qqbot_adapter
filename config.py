@@ -218,6 +218,14 @@ class QQBotAdapterConfig(BaseConfig):
             label="Markdown 消息",
             tag="general",
         )
+        media_upload_mode: str = Field(
+            default="chunked",
+            description="富媒体上传模式: chunked=分片上传(官方推荐)/url=URL直传/legacy=file_data直传(未文档化,随时可能失效)",
+            label="媒体上传模式",
+            input_type="select",
+            choices=["chunked", "url", "legacy"],
+            tag="general",
+        )
         enable_passive_reply_probability: bool = Field(
             default=False,
             description="开启后在 5 分钟窗口内按概率决定是否使用 msg_id 被动回复",

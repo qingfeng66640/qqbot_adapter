@@ -56,7 +56,7 @@ class QQBotAdapter(BaseAdapter):
     """
 
     adapter_name = "qqbot_adapter"
-    adapter_version = "1.7.1"
+    adapter_version = "1.8.0"
     adapter_description = "QQ 官方机器人适配器（小龙虾 Bot），基于 WebSocket OpCode 网关协议"
     platform = "qq"
 
@@ -147,6 +147,7 @@ class QQBotAdapter(BaseAdapter):
             retry_backoff_max=config.http.retry_backoff_max,
             retry_jitter=config.http.retry_jitter,
             markdown_support=config.features.markdown_support,
+            media_upload_mode=config.features.media_upload_mode,
             enable_passive_reply_probability=config.features.enable_passive_reply_probability,
             passive_reply_rate=config.features.passive_reply_rate,
             debug_log_outbound_payload=config.features.debug_log_outbound_payload,

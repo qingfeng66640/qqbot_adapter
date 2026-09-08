@@ -92,7 +92,7 @@ Adapter 不负责 ACK、callback 路由或业务幂等。订阅者应仅对官�
 
 ## 入群申请事件出口
 
-`GROUP_JOIN_REQUEST` 使用默认已包含的 `GROUP_AND_C2C_EVENT (1 << 25)`，无需额外启用 Interaction intent；但只有 Bot 是目标群管理员时，QQ 才会投递该事件。Adapter 发布：
+`GROUP_JOIN_REQUEST` 归属于 `GROUP_MEMBER_EVENT (1 << 24)`，不包含在默认 intents `GROUP_AND_C2C_EVENT (1 << 25)` 中，需显式配置（如 `50331648`）；且只有 Bot 是目标群管理员时，QQ 才会投递该事件。Adapter 发布：
 
 ```text
 qqbot_adapter.group_join_request
@@ -117,7 +117,7 @@ QQ 的消息 ID 与引用索引是不同字段，Adapter 不会互相替代：
 
 ## 群成员事件出口
 
-接收 `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` 需要显式订阅 `GROUP_MEMBER_EVENT (1 << 24)`。默认 intents 仍只有 `GROUP_AND_C2C_EVENT (1 << 25)`，不会自动加入未授权 intent。
+接收 `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` / `GROUP_JOIN_REQUEST` 需要显式订阅 `GROUP_MEMBER_EVENT (1 << 24)`。默认 intents 仍只有 `GROUP_AND_C2C_EVENT (1 << 25)`，不会自动加入未授权 intent。
 
 事件分别发布为：
 
@@ -189,15 +189,17 @@ QQ 官方仅声明群聊和文字子频道支持该 @ 标签；本 Adapter 的 C
 
 出站 `image`、`emoji`、`video`、`voice` 和 `file` 消息段会先上传，再使用返回的 `file_info` 发送 `msg_type=7` 消息：
 
-1. 向 C2C 或群文件接口上传 URL/base64 数据；
-2. 使用 `srv_send_msg=false` 获取非空的 `file_info`；
+1. 按 `features.media_upload_mode` 选择路径上传媒体（默认 `chunked`，见[配置指南](configuration.md#媒体上传模式)）；
+2. 获取非空的 `file_info`；
 3. 向消息接口发送富媒体请求。
 
-`emoji` 里的 GIF/PNG/JPG 图片表情包按图片（`file_type=1`）发送，不等同于 QQ 原生表情 ID。图片内联数据可使用裸 base64、`base64|<payload>` 或 `data:image/{gif,jpeg,png};base64,<payload>`；Adapter 会剥离前缀、严格校验 base64 与实际 GIF/JPEG/PNG 文件签名，且不会记录完整图片数据。动画 GIF 保持原始字节，避免破坏动画。远程 URL 上传同样会执行 SSRF 检查；仅接受公网 HTTP(S) URL。群聊当前不发送普通文件（QQ 平台限制）；图片、视频和语音按各自媒体类型处理。媒体 URL 上传失败时，适配器会尝试将原始 URL 作为文本链接发送。
+QQ 官方 `/files` 接口只文档化了 `url` 平台代下载与 `upload_id` 分片上传合并两种方式。默认模式下，内联 Base64 媒体（Core `base64|` 数据）落盘临时文件后走分片上传（`upload_prepare` → 分片 PUT → `upload_part_finish` → 携带 `upload_id` 合并），URL 媒体直接交给 QQ 平台下载；两者都在上传后用 `file_info` 走第二阶段发送。`legacy` 模式保留未文档化的 `file_data` 直传，仅作兼容回退。
 
-`file_info` 是与上传目标绑定、可能带有效期的不透明值。上传响应缺失、为空或类型不正确时，Adapter 不会继续发出第二阶段媒体消息。
+`emoji` 里的 GIF/PNG/JPG 图片表情包按图片（`file_type=1`）发送，不等同于 QQ 原生表情 ID。图片内联数据可使用裸 base64、`base64|<payload>` 或 `data:image/{gif,jpeg,png};base64,<payload>`；Adapter 会剥离前缀、严格校验 base64 与实际 GIF/JPEG/PNG 文件签名，且不会记录完整图片数据。动画 GIF 保持原始字节，避免破坏动画。远程 URL 上传会执行 SSRF 检查；仅接受公网 HTTP(S) URL。群聊当前不发送普通文件（QQ 平台限制）；图片、视频和语音按各自媒体类型处理。媒体 URL 上传失败时，适配器会尝试将原始 URL 作为文本链接发送；Base64 媒体失败无可兜底链接，直接返回发送失败。
 
-内部还实现了本地大文件分片上传能力，但目前未通过 `QQBotService` 作为稳定公共接口开放。
+`file_info` 是与上传目标绑定、可能带有效期的不透明值。上传响应缺失、为空或类型不正确时，Adapter 不会继续发出第二阶段媒体消息。分片上传合并响应同样返回 `file_info`/`file_uuid`/`ttl`，与直传响应字段一致。
+
+本地大文件分片上传也可通过 `SendHandler.upload_media_chunked()` 对本地文件路径直接使用；该接口尚未通过 `QQBotService` 作为稳定公共接口开放。
 
 ## 被动回复与主动消息
 

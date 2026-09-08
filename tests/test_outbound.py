@@ -251,7 +251,7 @@ async def test_image_upload_normalizes_base64_prefixes(
     prefix: str,
     payload: str,
 ) -> None:
-    handler = make_handler(token_provider)
+    handler = make_handler(token_provider, media_upload_mode="legacy")
     handler._post_api = AsyncMock(
         side_effect=[{"file_info": "info"}, {"id": "message"}]
     )  # type: ignore[method-assign]
@@ -268,7 +268,7 @@ async def test_image_upload_normalizes_base64_prefixes(
 
 
 async def test_voice_upload_strips_internal_base64_prefix(token_provider) -> None:
-    handler = make_handler(token_provider)
+    handler = make_handler(token_provider, media_upload_mode="legacy")
     handler._post_api = AsyncMock(
         side_effect=[{"file_info": "voice-info"}, {"id": "voice-message"}]
     )  # type: ignore[method-assign]
@@ -283,8 +283,154 @@ async def test_voice_upload_strips_internal_base64_prefix(token_provider) -> Non
     assert upload_body["file_data"] == "UklGRiQJAQBXQVZF"
 
 
+GIF_PAYLOAD = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+
+
+async def test_chunked_mode_uploads_inline_base64_via_chunked_upload(
+    monkeypatch: pytest.MonkeyPatch,
+    token_provider,
+) -> None:
+    """chunked 模式下内联 Base64 走分片上传，不调用 file_data 直传。"""
+    handler = make_handler(token_provider, media_upload_mode="chunked")
+    upload = AsyncMock(return_value={"file_uuid": "uuid", "file_info": "fi", "ttl": 300})
+    monkeypatch.setattr(outbound_module, "chunked_upload", upload)
+    handler._post_api = AsyncMock(return_value={"id": "message"})  # type: ignore[method-assign]
+
+    success = await handler._send_media_message({}, "group", "g", GIF_PAYLOAD, 1, "", "", False)
+
+    assert success is True
+    assert upload.await_args.kwargs["target_type"] == "group"
+    assert upload.await_args.kwargs["file_type"] == 1
+    # 只发一次最终消息，没有 file_data 直传
+    assert handler._post_api.await_count == 1
+    send_body = handler._post_api.await_args.args[2]
+    assert send_body["media"] == {"file_info": "fi"}
+
+
+async def test_chunked_mode_returns_false_when_chunked_upload_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    token_provider,
+) -> None:
+    handler = make_handler(token_provider, media_upload_mode="chunked")
+    monkeypatch.setattr(
+        outbound_module,
+        "chunked_upload",
+        AsyncMock(side_effect=RuntimeError("chunked down")),
+    )
+    handler._post_api = AsyncMock()  # type: ignore[method-assign]
+
+    success = await handler._send_media_message({}, "user", "u", GIF_PAYLOAD, 1, "", "", False)
+
+    assert success is False
+    handler._post_api.assert_not_awaited()
+
+
+async def test_chunked_mode_swallows_daily_limit_exceeded(
+    monkeypatch: pytest.MonkeyPatch,
+    token_provider,
+) -> None:
+    """UploadDailyLimitExceededError 被吞掉转为失败，不向上抛。"""
+    handler = make_handler(token_provider, media_upload_mode="chunked")
+    monkeypatch.setattr(
+        outbound_module,
+        "chunked_upload",
+        AsyncMock(
+            side_effect=outbound_module.UploadDailyLimitExceededError(
+                "tmp", 1024, "daily limit"
+            )
+        ),
+    )
+    handler._post_api = AsyncMock()  # type: ignore[method-assign]
+
+    success = await handler._send_media_message({}, "user", "u", GIF_PAYLOAD, 1, "", "", False)
+
+    assert success is False
+    handler._post_api.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["chunked", "url", "legacy"])
+async def test_url_media_direct_upload_in_all_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    token_provider,
+    mode: str,
+) -> None:
+    """URL 媒体在三种模式下都走官方 url 直传。"""
+    handler = make_handler(token_provider, media_upload_mode=mode)
+    upload = AsyncMock(return_value={"file_info": "fi"})
+    monkeypatch.setattr(outbound_module, "chunked_upload", upload)
+    monkeypatch.setattr(outbound_module, "is_private_url", AsyncMock(return_value=False))
+    handler._post_api = AsyncMock(
+        side_effect=[{"file_info": "info"}, {"id": "message"}]
+    )  # type: ignore[method-assign]
+
+    success = await handler._send_media_message(
+        {}, "user", "u", "https://example.test/a.png", 1, "", "", False
+    )
+
+    assert success is True
+    upload.assert_not_awaited()
+    upload_body = handler._post_api.await_args_list[0].args[2]
+    assert upload_body["url"] == "https://example.test/a.png"
+    assert "file_data" not in upload_body
+
+
+async def test_proactive_image_chunked_mode_uses_chunked_upload(
+    monkeypatch: pytest.MonkeyPatch,
+    token_provider,
+) -> None:
+    """主动图片发送在 chunked 模式下同样走分片上传。"""
+    handler = make_handler(token_provider, media_upload_mode="chunked")
+    upload = AsyncMock(return_value={"file_uuid": "uuid", "file_info": "fi", "ttl": 300})
+    monkeypatch.setattr(outbound_module, "chunked_upload", upload)
+    handler._post_api = AsyncMock(return_value={"id": "message"})  # type: ignore[method-assign]
+
+    result = await handler.send_proactive_image("group", "g", GIF_PAYLOAD)
+
+    assert result["success"] is True
+    assert result["message_id"] == "message"
+    upload.assert_awaited_once()
+    assert handler._post_api.await_args.args[2]["media"] == {"file_info": "fi"}
+
+
+async def test_proactive_image_chunked_failure_returns_error(
+    monkeypatch: pytest.MonkeyPatch,
+    token_provider,
+) -> None:
+    handler = make_handler(token_provider, media_upload_mode="chunked")
+    monkeypatch.setattr(
+        outbound_module,
+        "chunked_upload",
+        AsyncMock(side_effect=RuntimeError("chunked down")),
+    )
+    handler._post_api = AsyncMock()  # type: ignore[method-assign]
+
+    result = await handler.send_proactive_image("user", "u", GIF_PAYLOAD)
+
+    assert result["success"] is False
+    handler._post_api.assert_not_awaited()
+
+
+async def test_legacy_mode_keeps_file_data_direct_upload(
+    monkeypatch: pytest.MonkeyPatch,
+    token_provider,
+) -> None:
+    """legacy 模式下内联 Base64 保持 file_data 直传行为。"""
+    handler = make_handler(token_provider, media_upload_mode="legacy")
+    upload = AsyncMock(return_value={"file_info": "fi"})
+    monkeypatch.setattr(outbound_module, "chunked_upload", upload)
+    handler._post_api = AsyncMock(
+        side_effect=[{"file_info": "info"}, {"id": "message"}]
+    )  # type: ignore[method-assign]
+
+    success = await handler._send_media_message({}, "user", "u", GIF_PAYLOAD, 1, "", "", False)
+
+    assert success is True
+    upload.assert_not_awaited()
+    assert handler._post_api.await_args_list[0].args[2]["file_data"] == GIF_PAYLOAD
+
+
 async def test_envelope_fails_when_voice_upload_fails(token_provider) -> None:
-    handler = make_handler(token_provider)
+    handler = make_handler(token_provider, media_upload_mode="legacy")
     handler._post_api = AsyncMock(
         side_effect=[{}, RuntimeError("voice upload failed")]
     )  # type: ignore[method-assign]
@@ -301,7 +447,7 @@ async def test_envelope_fails_when_voice_upload_fails(token_provider) -> None:
 
 
 async def test_emoji_segment_sends_as_image(token_provider) -> None:
-    handler = make_handler(token_provider)
+    handler = make_handler(token_provider, media_upload_mode="legacy")
     handler._post_api = AsyncMock(
         side_effect=[{"file_info": "info"}, {"id": "message"}]
     )  # type: ignore[method-assign]
@@ -343,7 +489,7 @@ async def test_media_does_not_send_when_upload_lacks_valid_file_info(
     token_provider,
     file_info: object,
 ) -> None:
-    handler = make_handler(token_provider)
+    handler = make_handler(token_provider, media_upload_mode="legacy")
     handler._post_api = AsyncMock(return_value={"file_info": file_info})  # type: ignore[method-assign]
 
     await handler._send_media_message(
@@ -361,7 +507,7 @@ async def test_media_does_not_send_when_upload_lacks_valid_file_info(
 
 
 async def test_media_rechecks_passive_reply_after_upload(token_provider) -> None:
-    handler = make_handler(token_provider)
+    handler = make_handler(token_provider, media_upload_mode="legacy")
     handler._post_api = AsyncMock(
         side_effect=[{"file_uuid": "uuid", "file_info": "info"}, {}]
     )  # type: ignore[method-assign]

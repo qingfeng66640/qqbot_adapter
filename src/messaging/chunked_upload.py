@@ -10,6 +10,8 @@
 3. 所有分片完成后，调用完成文件上传接口 → 获取 file_info
 
 注意：分片之间并行上传，每个分片的"上传 + 完成"是串行的。
+分片 index 基数（0-based / 1-based）以 upload_prepare 响应中首个分片的
+index 值运行时判断，part_index 原样回传给 upload_part_finish。
 """
 from __future__ import annotations
 
@@ -351,7 +353,7 @@ async def _upload_part_finish(
         target_type: "user" 或 "group"
         target_id: user_openid 或 group_openid
         upload_id: 上传任务 ID
-        part_index: 分片索引（从 1 开始）
+        part_index: 分片索引，对应 UploadPart.index（基数由服务端响应决定，原样回传）
         block_size: 分片大小
         md5: 分片数据的 MD5
         http_client: 共享的 httpx.AsyncClient
@@ -502,18 +504,28 @@ async def chunked_upload(
     upload_id = prepare_resp.get("upload_id", "")
     block_size = int(prepare_resp.get("block_size", 0))
     parts = prepare_resp.get("parts", [])
-    concurrency = min(
-        int(prepare_resp.get("concurrency", DEFAULT_CONCURRENT_PARTS)),
-        MAX_CONCURRENT_PARTS,
+    # 官方文档将并发数放在嵌套对象 upload_config.concurrency，
+    # 顶层 concurrency 仅作兼容旧响应结构
+    upload_config = prepare_resp.get("upload_config", {})
+    config_concurrency = 0
+    if isinstance(upload_config, dict):
+        config_concurrency = int(upload_config.get("concurrency", 0) or 0)
+    raw_concurrency = config_concurrency or int(
+        prepare_resp.get("concurrency", DEFAULT_CONCURRENT_PARTS) or DEFAULT_CONCURRENT_PARTS
     )
+    concurrency = max(1, min(raw_concurrency, MAX_CONCURRENT_PARTS))
 
     if not upload_id or not parts:
         raise RuntimeError(f"upload_prepare 响应异常: {prepare_resp}")
 
     total_parts = len(parts)
+    # 服务端分片 index 的基数历史上存在 0-based（官方文档）与 1-based（旧实现）两种：
+    # 以首个分片的 index 值判断，1-based 时首个分片 index == 1，0-based 时为 0
+    first_index = int(parts[0].get("index", 0)) if parts else 0
+    index_base = 1 if first_index >= 1 else 0
     logger.info(
         f"上传准备完成: upload_id={upload_id}, block_size={_format_file_size(block_size)}, "
-        f"parts={total_parts}, concurrency={concurrency}"
+        f"parts={total_parts}, concurrency={concurrency}, index_base={index_base}"
     )
 
     # 4. 并行上传所有分片（批次并发）
@@ -525,11 +537,11 @@ async def chunked_upload(
 
         使用返回值而非 nonlocal 累加，避免并发批次中的数据竞跑。
         """
-        part_index = part["index"]  # 1-based
+        part_index = int(part["index"])  # 0-based 或 1-based，由 index_base 决定
         presigned_url = part["presigned_url"]
 
-        # 计算本分片在文件中的偏移和长度
-        offset = (part_index - 1) * block_size
+        # 计算本分片在文件中的偏移和长度（0-based index 直接做乘法，1-based 需减一）
+        offset = (part_index - index_base) * block_size
         length = min(block_size, file_size - offset)
 
         # 读取分片数据

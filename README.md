@@ -70,6 +70,7 @@ shard_count = 1     # 当前仅支持单分片
 enable_group_message = true
 enable_c2c_message = true
 markdown_support = false
+media_upload_mode = "chunked"   # chunked=分片上传(默认) / url=URL直传 / legacy=file_data直传
 streaming = false
 streaming_content_type = "markdown"
 
@@ -82,11 +83,11 @@ http2 = true
 | 需求 | `connection.intents` |
 | --- | ---: |
 | 普通群聊与 C2C | `33554432` |
-| 普通群聊/C2C + 群成员事件 | `50331648` |
+| 普通群聊/C2C + 群成员事件/入群申请 | `50331648` |
 | 普通群聊/C2C + Interaction | `100663296` |
-| 普通群聊/C2C + 群成员事件 + Interaction | `117440512` |
+| 普通群聊/C2C + 群成员事件/入群申请 + Interaction | `117440512` |
 
-Intents 是按位组合的事件订阅掩码。对应权限必须先在 QQ 开放平台开通；Adapter 会在 Identify 中原样发送配置值，不会静默加入 `GROUP_MEMBER_EVENT (1 << 24)` 或 `INTERACTION (1 << 26)`。鉴权失败后的自动降级仅用于探测可用权限，不代表自动获得权限。完整 bit 对照、组合表达式和行为边界见[配置指南](docs/configuration.md#gateway-intents)。
+Intents 是按位组合的事件订阅掩码。对应权限必须先在 QQ 开放平台开通；Adapter 会在 Identify 中原样发送配置值，不会静默加入 `GROUP_MEMBER_EVENT (1 << 24)` 或 `INTERACTION (1 << 26)`。注意 `GROUP_JOIN_REQUEST`（加群申请）归属于 `GROUP_MEMBER_EVENT (1 << 24)`，默认值 `33554432` 不包含该事件。鉴权失败后的自动降级仅用于探测可用权限，不代表自动获得权限。完整 bit 对照、组合表达式和行为边界见[配置指南](docs/configuration.md#gateway-intents)。
 
 
 ### 3. 启动
@@ -209,6 +210,18 @@ qqbot_adapter/
 
 ## 更新内容
 
+### 1.8.0
+
+- 新增 `media_upload_mode` 配置（默认 `chunked`）：内联 Base64 媒体改走官方文档化的分片上传路径（落盘临时文件 → `upload_prepare` → 分片 PUT → `upload_part_finish` → 合并），不再依赖未文档化的 `file_data` 直传。
+- `url` 模式：URL 媒体由 QQ 平台直接下载（需公网可访问），Base64 媒体仍走分片上传；`legacy` 模式：保留原 `file_data` 直传行为作为兼容回退，该字段不在官方文档中，随时可能失效。
+- URL 媒体失败时的文本链接兜底在所有模式下保持不变。
+
+### 1.7.2
+
+- 对照 2026-09-08 官方文档更正 `GROUP_JOIN_REQUEST` 的 Intent 归属：该事件现归属于 `GROUP_MEMBER_EVENT (1 << 24)`，不再包含在默认 `GROUP_AND_C2C_EVENT (33554432)` 中；需接收加群申请的部署应将 intents 配置为 `50331648` 或更高组合值。
+- 修复分片上传并发读取：优先读取 `upload_prepare` 响应中嵌套的 `upload_config.concurrency`，缺失时回退顶层字段，均无配置时使用默认值。
+- 分片 index 基数改为运行时探测（按首个分片 `index` 值判断 0-based / 1-based），兼容官方文档与服务端实现差异，`upload_part_finish` 原样回传服务端下发的 index。
+
 ### 1.7.1
 
 - 修复单聊语音上传：将 Core 内部的 `base64|...` 标记转换为 QQ `/files` API 所需的纯 Base64，避免 WAV 语音因请求数据格式错误返回 `40011000`。
@@ -224,5 +237,5 @@ qqbot_adapter/
 ---
 
 **作者**：qf
-**版本**：1.7.1
+**版本**：1.8.0
 **许可证**：GPL-3.0
