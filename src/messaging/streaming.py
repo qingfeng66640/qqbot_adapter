@@ -429,7 +429,10 @@ class StreamingController:
                     return True
                 if not self._validate_prefix(text, "update"):
                     return False
+                # 在请求发出前即占用 index：请求一旦发出，服务端已记录该值，
+                # 后续请求（含 end）必须使用更大的 index，否则被拒绝为“index需要递增”
                 index = self._stream_index
+                self._stream_index += 1
 
             body: dict[str, Any] = {
                 "input_mode": STREAM_INPUT_MODE_REPLACE,
@@ -457,7 +460,6 @@ class StreamingController:
                 self._last_full_text = text
                 if self._pending_text == text:
                     self._pending_text = None
-                self._stream_index += 1
                 self.sent_chunks += 1
                 self._last_flush_time = time.monotonic()
                 self.last_error = None
@@ -512,7 +514,9 @@ class StreamingController:
                 if self._state == STATE_DONE:
                     return True
                 final_text = self._final_text or self._last_full_text
+                # 与 update 一致：发出前占用 index，服务端记录的值不会被后续请求复用
                 index = self._stream_index
+                self._stream_index += 1
             body: dict[str, Any] = {
                 "input_mode": STREAM_INPUT_MODE_REPLACE,
                 "input_state": STREAM_INPUT_STATE_DONE,
@@ -538,7 +542,6 @@ class StreamingController:
             async with self._state_lock:
                 self._last_full_text = final_text
                 self._pending_text = None
-                self._stream_index += 1
                 self.sent_chunks += 1
                 self._last_flush_time = time.monotonic()
                 self._state = STATE_DONE

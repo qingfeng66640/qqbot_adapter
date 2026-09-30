@@ -292,6 +292,51 @@ async def test_end_without_text_uses_pending_and_cancels_delayed_flush(
     assert controller.state == STATE_DONE
 
 
+async def test_end_does_not_reuse_index_of_in_flight_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """延迟 flush 已发出 update 时，end 必须使用更大的 index。
+
+    QQ 要求 index 严格递增：若 update 请求已发出但其 index 尚未回填，
+    end 复用该 index 会被服务端拒绝（请求参数index需要递增）。
+    """
+    from .conftest import FakeTaskManager
+
+    task_manager = FakeTaskManager(run_tasks=True)
+    controller = make_controller(throttle_ms=300)
+    controller._state = STATE_STREAMING
+    controller._stream_msg_id = "stream"
+    controller._stream_msg_seq = 1
+    controller._last_full_text = "a"
+    controller._stream_index = 5
+    controller._last_flush_time = streaming_module.time.monotonic()
+    update_reached_server = asyncio.Event()
+    finish_update = asyncio.Event()
+    sent_indexes: list[int] = []
+
+    async def post(url, headers, json, timeout):
+        sent_indexes.append(json["index"])
+        if json["input_state"] == 1:
+            update_reached_server.set()
+            await finish_update.wait()
+        return make_response()
+
+    controller._http_client.post = AsyncMock(side_effect=post)
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: task_manager)
+
+    assert await controller.update("ab") is True
+    await asyncio.wait_for(update_reached_server.wait(), timeout=1)
+
+    end_task = asyncio.create_task(controller.end("ab"))
+    await asyncio.sleep(0)
+    finish_update.set()
+    assert await asyncio.wait_for(end_task, timeout=1) is True
+
+    # update 与 end 的 index 必须不同，且 end 更大
+    assert len(sent_indexes) == 2, sent_indexes
+    assert sent_indexes[1] > sent_indexes[0], sent_indexes
+
+
 async def test_end_before_start_fails_without_request() -> None:
     controller = make_controller()
     controller._http_client.post = AsyncMock()
@@ -302,7 +347,7 @@ async def test_end_before_start_fails_without_request() -> None:
     controller._http_client.post.assert_not_awaited()
 
 
-async def test_done_failure_is_retryable_with_same_body() -> None:
+async def test_done_failure_is_retryable_with_advanced_index() -> None:
     controller = make_controller()
     controller._state = STATE_STREAMING
     controller._stream_msg_id = "stream"
@@ -325,7 +370,10 @@ async def test_done_failure_is_retryable_with_same_body() -> None:
 
     assert await controller.end() is True
     second_body = controller._http_client.post.await_args_list[1].kwargs["json"]
-    assert second_body == first_body
+    # 正文锁定不变，但 index 必须递增：失败请求可能已到达服务端
+    assert second_body["content_raw"] == first_body["content_raw"]
+    assert second_body["input_state"] == first_body["input_state"]
+    assert second_body["index"] > first_body["index"]
     assert controller.state == STATE_DONE
     assert controller.last_error is None
     assert await controller.end() is True
