@@ -192,6 +192,50 @@ async def test_send_identify_and_resume(fake_ws) -> None:
     assert resume == {"op": 6, "d": {"token": "QQBot token", "session_id": "session", "seq": 8}}
 
 
+async def test_server_reconnect_restarts_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    """服务端 op=7 关闭旧连接后，网关循环应建立第二条连接。"""
+    gateway = make_gateway()
+    gateway._reconnect_interval = 0.01
+
+    class ReconnectSocket:
+        def __init__(self) -> None:
+            self.messages: asyncio.Queue[str | None] = asyncio.Queue()
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+            await self.messages.put(None)
+
+        async def __aiter__(self):
+            while (message := await self.messages.get()) is not None:
+                yield message
+
+    first = ReconnectSocket()
+    second = ReconnectSocket()
+    await first.messages.put(json.dumps({"op": 7, "d": None}))
+    connected_again = asyncio.Event()
+    attempts = 0
+
+    async def connect() -> None:
+        nonlocal attempts
+        attempts += 1
+        gateway._ws = first if attempts == 1 else second
+        gateway._listen_task = FakeTaskInfo(asyncio.create_task(gateway._listen_loop()))
+        if attempts == 2:
+            connected_again.set()
+
+    monkeypatch.setattr(gateway, "connect", connect)
+    monkeypatch.setattr(gateway_module.random, "uniform", lambda *_: 0)
+    runner = asyncio.create_task(gateway.start())
+    try:
+        await asyncio.wait_for(connected_again.wait(), timeout=0.3)
+        assert attempts == 2
+        assert first.closed is True
+    finally:
+        await gateway.stop()
+        await asyncio.wait_for(runner, timeout=1)
+
+
 async def test_stop_cancels_tasks_and_closes_ws(fake_ws) -> None:
     gateway = make_gateway()
 

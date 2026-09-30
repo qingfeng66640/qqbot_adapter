@@ -494,9 +494,6 @@ class GatewayConnection:
                 await self._ws.close()
             except Exception:
                 pass
-            self._ws = None
-        if self._listen_task:
-            self._listen_task.cancel()
 
     async def _handle_invalid_session(self) -> None:
         """处理 OpCode 9 Invalid Session。
