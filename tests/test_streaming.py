@@ -246,6 +246,132 @@ async def test_concurrent_updates_do_not_bypass_session_throttle(
     assert controller._flush_pending is True
 
 
+async def test_cancelled_immediate_flush_retries_unsent_text_before_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from .conftest import FakeTaskManager
+
+    task_manager = FakeTaskManager(run_tasks=True)
+    controller = make_controller(throttle_ms=300)
+    controller._state = STATE_STREAMING
+    controller._stream_msg_id = "stream"
+    controller._stream_msg_seq = 1
+    controller._last_full_text = "a"
+    controller._last_flush_time = streaming_module.time.monotonic() - 1.0
+    first_request_started = asyncio.Event()
+    retry_started = asyncio.Event()
+    bodies: list[dict] = []
+
+    async def post(_url, headers, json, timeout):
+        bodies.append(json.copy())
+        if len(bodies) == 1:
+            first_request_started.set()
+            await asyncio.Event().wait()
+        if len(bodies) == 2:
+            retry_started.set()
+        return make_response()
+
+    controller._http_client.post = AsyncMock(side_effect=post)
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: task_manager)
+    first_update = asyncio.create_task(controller.update("ab"))
+    try:
+        await asyncio.wait_for(first_request_started.wait(), timeout=1)
+        first_update.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await first_update
+
+        retry_info = controller._delayed_flush_task
+        assert retry_info is not None and retry_info.task is not None
+        await asyncio.wait_for(retry_started.wait(), timeout=1)
+        await retry_info.task
+        assert controller._flush_pending is False
+        assert await controller.end("ab") is True
+        assert [body["content_raw"] for body in bodies] == ["ab", "ab", "ab"]
+        assert [body["index"] for body in bodies] == [0, 1, 2]
+        assert bodies[-1]["input_state"] == 10
+    finally:
+        if not first_update.done():
+            first_update.cancel()
+            await asyncio.gather(first_update, return_exceptions=True)
+        await task_manager.close()
+
+
+async def test_cancelled_flush_reschedules_concurrent_pending_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from .conftest import FakeTaskManager
+
+    task_manager = FakeTaskManager(run_tasks=True)
+    controller = make_controller(throttle_ms=300)
+    controller._state = STATE_STREAMING
+    controller._stream_msg_id = "stream"
+    controller._stream_msg_seq = 1
+    controller._last_full_text = "a"
+    controller._last_flush_time = streaming_module.time.monotonic() - 1.0
+    first_request_started = asyncio.Event()
+    retry_started = asyncio.Event()
+    bodies: list[dict] = []
+
+    async def post(_url, headers, json, timeout):
+        bodies.append(json.copy())
+        if len(bodies) == 1:
+            first_request_started.set()
+            await asyncio.Event().wait()
+        if len(bodies) == 2:
+            retry_started.set()
+        return make_response()
+
+    controller._http_client.post = AsyncMock(side_effect=post)
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: task_manager)
+    first_update = asyncio.create_task(controller.update("ab"))
+    try:
+        await asyncio.wait_for(first_request_started.wait(), timeout=1)
+        assert await controller.update("abc") is True
+        first_update.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await first_update
+
+        retry_info = controller._delayed_flush_task
+        assert retry_info is not None and retry_info.task is not None
+        await asyncio.wait_for(retry_started.wait(), timeout=1)
+        await retry_info.task
+        assert controller._pending_text is None
+        assert controller._flush_pending is False
+        assert await controller.end("abc") is True
+        assert [body["content_raw"] for body in bodies] == ["ab", "abc", "abc"]
+        assert [body["index"] for body in bodies] == [0, 1, 2]
+        assert bodies[-1]["input_state"] == 10
+    finally:
+        if not first_update.done():
+            first_update.cancel()
+            await asyncio.gather(first_update, return_exceptions=True)
+        await task_manager.close()
+
+
+async def test_failed_immediate_flush_does_not_reschedule(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_task_manager,
+) -> None:
+    controller = make_controller()
+    controller._state = STATE_STREAMING
+    controller._stream_msg_id = "stream"
+    controller._stream_msg_seq = 1
+    controller._last_full_text = "a"
+    controller._last_flush_time = streaming_module.time.monotonic() - 1.0
+    controller._http_client.post = AsyncMock(side_effect=httpx.ConnectError("down"))
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: fake_task_manager)
+
+    assert await controller.update("ab") is False
+
+    controller._http_client.post.assert_awaited_once()
+    assert controller._pending_text == "ab"
+    assert controller._flush_pending is False
+    assert controller._delayed_flush_task is None
+    assert fake_task_manager.created == []
+
+
 async def test_flush_completion_reschedules_text_arriving_at_boundary(
     monkeypatch: pytest.MonkeyPatch,
     fake_task_manager,

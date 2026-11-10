@@ -292,6 +292,30 @@ class GatewayConnection:
             logger.info(f"将在 {wait_time} 秒后重连（第 {attempt} 次）...")
             await asyncio.sleep(wait_time)
 
+    async def _close_current_ws(self) -> None:
+        """关闭当前 WebSocket，但保留引用供重连流程使用。"""
+        ws = self._ws
+        if ws is None:
+            return
+        try:
+            await ws.close()
+        except Exception:
+            logger.debug("关闭当前 WebSocket 时出错", exc_info=True)
+
+    async def _discard_ws(self) -> None:
+        """关闭当前 WebSocket 并丢弃引用；可重复调用。"""
+        ws = self._ws
+        if ws is None:
+            return
+        try:
+            await ws.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("关闭并丢弃 WebSocket 时出错", exc_info=True)
+        if self._ws is ws:
+            self._ws = None
+
     async def stop(self) -> None:
         """停止网关连接"""
         self._running = False
@@ -319,13 +343,7 @@ class GatewayConnection:
                     pass
             self._listen_task = None
 
-        # 关闭 WS
-        if self._ws:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-            self._ws = None
+        await self._discard_ws()
 
         logger.info("网关连接已停止")
 
@@ -489,11 +507,7 @@ class GatewayConnection:
 
         保留 session_id 和 seq 用于 Resume。
         """
-        if self._ws:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
+        await self._close_current_ws()
 
     async def _handle_invalid_session(self) -> None:
         """处理 OpCode 9 Invalid Session。
@@ -531,9 +545,9 @@ class GatewayConnection:
                     "所有 intents 均不可用，机器人可能未上线或无权限。"
                     " 请检查 QQ 开放平台的应用状态和 intents 订阅配置。"
                 )
-                # 停止重连：清空 _ws 引用，由 stop() 统一关闭
+                # 停止重连：关闭当前连接并丢弃引用
                 self._running = False
-                self._ws = None
+                await self._discard_ws()
 
     async def _send_identify(self) -> None:
         """发送 OpCode 2 Identify"""

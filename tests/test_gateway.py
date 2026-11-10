@@ -169,6 +169,94 @@ async def test_invalid_session_paths(fake_ws) -> None:
     assert gateway._running is False
 
 
+async def test_invalid_session_without_fallback_closes_and_discards_ws() -> None:
+    gateway = make_gateway(intents=1 << 26)
+    websocket = MagicMock()
+    websocket.close = AsyncMock()
+    gateway._ws = websocket
+    gateway._running = True
+
+    await gateway._handle_invalid_session()
+
+    websocket.close.assert_awaited_once_with()
+    assert gateway._running is False
+    assert gateway._ws is None
+
+
+async def test_discard_ws_is_idempotent_and_clears_reference_after_close() -> None:
+    gateway = make_gateway()
+    websocket = MagicMock()
+
+    async def close() -> None:
+        assert gateway._ws is websocket
+
+    websocket.close = AsyncMock(side_effect=close)
+    gateway._ws = websocket
+
+    await gateway._discard_ws()
+    await gateway._discard_ws()
+
+    websocket.close.assert_awaited_once_with()
+    assert gateway._ws is None
+
+
+async def test_stop_retries_ws_close_cancelled_with_listener() -> None:
+    gateway = make_gateway(intents=1 << 26)
+    websocket = MagicMock()
+    close_started = asyncio.Event()
+    first_close_cancelled = asyncio.Event()
+    close_calls = 0
+
+    async def close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls == 1:
+            close_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                first_close_cancelled.set()
+                raise
+
+    websocket.close = AsyncMock(side_effect=close)
+    gateway._ws = websocket
+    gateway._running = True
+    listener = asyncio.create_task(gateway._handle_invalid_session())
+    gateway._listen_task = FakeTaskInfo(listener)
+
+    await close_started.wait()
+    await gateway.stop()
+
+    assert listener.cancelled()
+    assert first_close_cancelled.is_set()
+    assert close_calls == 2
+    assert gateway._ws is None
+
+
+async def test_discard_ws_clears_reference_when_close_fails() -> None:
+    gateway = make_gateway()
+    websocket = MagicMock()
+    websocket.close = AsyncMock(side_effect=RuntimeError("close failed"))
+    gateway._ws = websocket
+
+    await gateway._discard_ws()
+
+    websocket.close.assert_awaited_once_with()
+    assert gateway._ws is None
+
+
+async def test_reconnect_closes_ws_but_retains_reference() -> None:
+    gateway = make_gateway()
+    websocket = MagicMock()
+    websocket.close = AsyncMock()
+    gateway._ws = websocket
+
+    await gateway._handle_reconnect()
+
+    websocket.close.assert_awaited_once_with()
+    assert gateway._ws is websocket
+
+
 async def test_send_identify_and_resume(fake_ws) -> None:
     gateway = make_gateway()
     gateway._ws = fake_ws

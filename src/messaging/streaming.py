@@ -389,8 +389,23 @@ class StreamingController:
                 )
                 return True
 
-        succeeded = await self._flush_update()
-        await self._finish_flush_cycle(succeeded)
+        succeeded = False
+        retry_unsent = False
+        try:
+            succeeded = await self._flush_update()
+        except asyncio.CancelledError:
+            retry_unsent = True
+            raise
+        finally:
+            self._flush_pending = False
+            try:
+                await self._finish_flush_cycle(succeeded, retry_unsent=retry_unsent)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    f"流式 flush 清理失败: user={self._user_openid}", exc_info=True
+                )
         return succeeded
 
     async def _delayed_flush(self, delay_ms: float) -> None:
@@ -401,13 +416,19 @@ class StreamingController:
         finally:
             await self._finish_flush_cycle(succeeded)
 
-    async def _finish_flush_cycle(self, succeeded: bool) -> None:
+    async def _finish_flush_cycle(
+        self, succeeded: bool, *, retry_unsent: bool = False
+    ) -> None:
         """释放当前 flush 所有权，并为发送期间到达的新正文安排下一轮。"""
         async with self._state_lock:
             self._flush_pending = False
             self._delayed_flush_task = None
+            has_unsent_text = (
+                self._pending_text is not None
+                and self._pending_text != self._last_full_text
+            )
             if (
-                succeeded
+                (succeeded or (retry_unsent and has_unsent_text))
                 and self._state == STATE_STREAMING
                 and self._pending_text is not None
             ):
