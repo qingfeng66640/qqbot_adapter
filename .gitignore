@@ -48,3 +48,9 @@ REVIEW.md
 
 # Progress documentation
 .progress/
+
+# Validation artifacts (local review runs, coverage reports and sample binaries)
+.validation/
+.review-validation*/
+.coverage-results/
+*.sample.bin
