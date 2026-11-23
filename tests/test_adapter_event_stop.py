@@ -76,7 +76,12 @@ async def test_real_manager_event_handler_can_stop_adapter_without_wait_cycle(
     holder: dict[str, Any] = {}
 
     async def stop_handler(name: str, params: dict[str, Any]) -> tuple[EventDecision, dict[str, Any]]:
-        """Invoke the same public Adapter API called by plugin event handlers."""
+        """Check the dispatch identity and invoke the same public Adapter API."""
+        if event_kind == "interaction":
+            assert params["event_id"] == "INTERACTION_CREATE:offline-envelope"
+            assert params["interaction_id"] == "offline-interaction"
+        else:
+            assert params["event_id"] == "offline-request"
         current = asyncio.current_task()
         saved_gateway = holder["gateway"]
         listener = saved_gateway._listen_task.task
@@ -123,6 +128,7 @@ async def test_real_manager_event_handler_can_stop_adapter_without_wait_cycle(
     socket = runtime.sockets[0]
     socket.messages.put_nowait(json.dumps({
         "op": 0, "t": event_type, "s": 2, "d": payload,
+        "id": f"{event_type}:offline-envelope",
     }))
     await asyncio.wait_for(callback_returned.wait(), timeout=2)
     observation = observations[0]

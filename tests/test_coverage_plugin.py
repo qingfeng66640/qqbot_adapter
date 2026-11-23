@@ -14,6 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from src.core.components import loader
+from src.kernel.event import EventBus, EventDecision
 
 from ..config import QQBotAdapterConfig
 from ..services.qqbot_service import QQBotService
@@ -332,6 +333,7 @@ async def test_reconnect_requires_an_open_shared_client(
 @pytest.mark.parametrize("old_task", ["absent", "detached", "done", "cancel", "error"])
 @pytest.mark.parametrize("ready", [False, True])
 async def test_manual_reconnect_replaces_gateway_and_preserves_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
     plugin_module: ModuleType, offline_runtime: SimpleNamespace, old_task: str, ready: bool,
 ) -> None:
     """Reconnect drains old scheduler handles and keeps real protocol callbacks attached."""
@@ -372,6 +374,22 @@ async def test_manual_reconnect_replaces_gateway_and_preserves_dispatch(
         })
         sink.send.assert_awaited_once()
         assert sink.send.await_args.args[0]["message_segment"]["data"] == "still routed"
+
+        from ..src.handlers import inbound
+
+        publish = AsyncMock()
+        bus = SimpleNamespace(publish=publish, get_subscribers=lambda _event: [object()])
+        monkeypatch.setattr(inbound, "get_event_bus", lambda: bus)
+        await adapter.gateway._handle_payload({
+            "op": 0, "t": "INTERACTION_CREATE", "s": 4, "id": "INTERACTION_CREATE:resume-event",
+            "d": {"id": "resume-ack", "type": 11},
+        })
+        publish.assert_awaited_once()
+        event, params = publish.await_args.args
+        assert event == inbound.QQBOT_INTERACTION_CREATE_EVENT
+        assert params["event_id"] == "INTERACTION_CREATE:resume-event"
+        assert params["interaction_id"] == "resume-ack"
+        assert sink.send.await_count == 1
     finally:
         await adapter.on_adapter_unloaded()
 
@@ -476,3 +494,58 @@ async def test_bot_info_uses_cached_user_identity_not_app_id(
         adapter._gateway = gateway
         assert not await adapter.health_check()
         assert await adapter.get_bot_info() == expected
+
+
+async def test_interaction_ids_reach_real_bus_before_and_after_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+    plugin_module: ModuleType,
+    offline_runtime: SimpleNamespace,
+) -> None:
+    """Keep wire reply and ACK IDs independent across both listener lifetimes."""
+    from ..src.handlers import inbound
+
+    bus = EventBus("offline-qqbot-interaction")
+    monkeypatch.setattr(inbound, "get_event_bus", lambda: bus)
+    received: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+
+    async def capture(event: str, params: dict[str, Any]) -> tuple[EventDecision, dict[str, Any]]:
+        """Act as the isolated downstream EventBus consumer."""
+        received.put_nowait((event, params))
+        return EventDecision.SUCCESS, params
+
+    unsubscribe = bus.subscribe(inbound.QQBOT_INTERACTION_CREATE_EVENT, capture)
+    sink = SimpleNamespace(send=AsyncMock())
+    adapter = plugin_module.QQBotAdapter(sink, plugin_module.QQBotAdapterPlugin(make_config()))
+    try:
+        await adapter.on_adapter_loaded()
+        for round_number in (1, 2):
+            if round_number == 2:
+                await adapter.reconnect()
+                assert offline_runtime.sockets[0].closed
+            assert offline_runtime.connect_calls == round_number
+            assert await adapter.health_check()
+            socket = offline_runtime.sockets[-1]
+            socket.messages.put_nowait(json.dumps({
+                "op": 0, "t": "INTERACTION_CREATE", "s": 2,
+                "id": f"INTERACTION_CREATE:wire-{round_number}",
+                "d": {"id": f"ack-{round_number}", "type": 11, "scene": "group",
+                      "group_openid": "group", "group_member_openid": "member"},
+            }))
+            socket.messages.put_nowait(json.dumps({
+                "op": 0, "t": "INTERACTION_CREATE", "s": 3,
+                "d": {"id": f"ack-only-{round_number}", "type": 11},
+            }))
+            for event_id, interaction_id in (
+                (f"INTERACTION_CREATE:wire-{round_number}", f"ack-{round_number}"),
+                ("", f"ack-only-{round_number}"),
+            ):
+                event, params = await asyncio.wait_for(received.get(), timeout=1)
+                assert event == inbound.QQBOT_INTERACTION_CREATE_EVENT
+                assert params["event_id"] == event_id
+                assert params["interaction_id"] == params["raw_event"]["id"] == interaction_id
+        assert received.empty()
+        sink.send.assert_not_awaited()
+        assert {req.url.path for req in offline_runtime.requests} == {"/gateway", "/app/getAppAccessToken"}
+    finally:
+        unsubscribe()
+        await adapter.on_adapter_unloaded()
