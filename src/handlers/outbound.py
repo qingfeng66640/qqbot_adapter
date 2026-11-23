@@ -7,6 +7,7 @@ import binascii
 import html
 import os
 import random
+import re
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -73,6 +74,8 @@ _IMAGE_SIGNATURES: dict[str, bytes] = {
     "png": b"\x89PNG\r\n\x1a\n",
 }
 MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
+# 群通知需由 Expand 的显式业务出口检查管理员条件，不从普通正文隐式触发。
+_EVERYONE_TAG = re.compile(r"<\s*qqbot-at-everyone\b[^>]*>|@everyone|<@all>", re.IGNORECASE)
 
 
 def _image_format(data: bytes) -> str | None:
@@ -349,7 +352,9 @@ class SendHandler:
         return False
 
     def _build_text_body(self, content: str) -> dict[str, Any]:
-        """根据 Markdown 开关构建普通文本发送体。"""
+        """构建普通文本发送体，不赋予正文群通知权限。"""
+        if _EVERYONE_TAG.search(content):
+            raise ValueError("普通消息不能 @全体成员，请使用 Expand 的显式群通知 Service")
         if self._markdown_support:
             return {
                 "msg_type": MSG_TYPE_MARKDOWN,

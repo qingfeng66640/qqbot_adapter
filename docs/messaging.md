@@ -185,6 +185,10 @@ Core 使用 `{"type": "at", "data": "<user_openid>"}` 消息段表达主动 @ �
 
 QQ 官方仅声明群聊和文字子频道支持该 @ 标签；本 Adapter 的 C2C 出站消息会忽略 `at` 段，不发送标签或原始 OpenID。引用回复是否附带 `at` 段由 Core 决定，Adapter 只渲染实际收到的消息段。
 
+### @全体成员的显式边界
+
+本地 2026-10-26 官方文本交互文档允许管理员机器人在群文本/Markdown 中使用 `<qqbot-at-everyone />`，每群自然日只能一次；旧 `@everyone` 协议即将弃用。普通 Adapter 文本/Markdown（包括主动文本和媒体失败后的文本回退）遇到新旧全体提及指令会明确失败，不自动注入、不转换旧协议，也不把私聊改投群聊。业务通知应走 Expand 的显式 Service，不能把任意模型正文当作全体通知许可；QQ 平台仍是权限及自然日配额的最终权威。
+
 ### 富媒体
 
 出站 `image`、`emoji`、`video`、`voice` 和 `file` 消息段会先上传，再使用返回的 `file_info` 发送 `msg_type=7` 消息：
