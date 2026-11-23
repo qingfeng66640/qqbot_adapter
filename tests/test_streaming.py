@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from src.kernel.concurrency import TaskManager
+
 from ..src.messaging import streaming as streaming_module
 from ..src.messaging.streaming import (
     STATE_DONE,
@@ -215,6 +217,7 @@ async def test_throttled_updates_keep_latest_text(
 async def test_concurrent_updates_do_not_bypass_session_throttle(
     monkeypatch: pytest.MonkeyPatch,
     fake_task_manager,
+    local_task_manager: TaskManager,
 ) -> None:
     controller = make_controller(throttle_ms=300)
     controller._state = STATE_STREAMING
@@ -234,7 +237,10 @@ async def test_concurrent_updates_do_not_bypass_session_throttle(
     controller._post_stream = post_stream  # type: ignore[method-assign]
     monkeypatch.setattr(streaming_module, "get_task_manager", lambda: fake_task_manager)
 
-    first_update = asyncio.create_task(controller.update("ab"))
+    first_update = local_task_manager.create_task(
+        controller.update("ab"), name="test_streaming_update"
+    ).task
+    assert first_update is not None
     await first_started.wait()
     assert await controller.update("abc") is True
     assert sent_texts == ["ab"]
@@ -248,10 +254,8 @@ async def test_concurrent_updates_do_not_bypass_session_throttle(
 
 async def test_cancelled_immediate_flush_retries_unsent_text_before_end(
     monkeypatch: pytest.MonkeyPatch,
+    local_task_manager: TaskManager,
 ) -> None:
-    from .conftest import FakeTaskManager
-
-    task_manager = FakeTaskManager(run_tasks=True)
     controller = make_controller(throttle_ms=300)
     controller._state = STATE_STREAMING
     controller._stream_msg_id = "stream"
@@ -272,8 +276,11 @@ async def test_cancelled_immediate_flush_retries_unsent_text_before_end(
         return make_response()
 
     controller._http_client.post = AsyncMock(side_effect=post)
-    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: task_manager)
-    first_update = asyncio.create_task(controller.update("ab"))
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: local_task_manager)
+    first_update = local_task_manager.create_task(
+        controller.update("ab"), name="test_streaming_update"
+    ).task
+    assert first_update is not None
     try:
         await asyncio.wait_for(first_request_started.wait(), timeout=1)
         first_update.cancel()
@@ -294,15 +301,12 @@ async def test_cancelled_immediate_flush_retries_unsent_text_before_end(
         if not first_update.done():
             first_update.cancel()
             await asyncio.gather(first_update, return_exceptions=True)
-        await task_manager.close()
 
 
 async def test_cancelled_flush_reschedules_concurrent_pending_update(
     monkeypatch: pytest.MonkeyPatch,
+    local_task_manager: TaskManager,
 ) -> None:
-    from .conftest import FakeTaskManager
-
-    task_manager = FakeTaskManager(run_tasks=True)
     controller = make_controller(throttle_ms=300)
     controller._state = STATE_STREAMING
     controller._stream_msg_id = "stream"
@@ -323,8 +327,11 @@ async def test_cancelled_flush_reschedules_concurrent_pending_update(
         return make_response()
 
     controller._http_client.post = AsyncMock(side_effect=post)
-    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: task_manager)
-    first_update = asyncio.create_task(controller.update("ab"))
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: local_task_manager)
+    first_update = local_task_manager.create_task(
+        controller.update("ab"), name="test_streaming_update"
+    ).task
+    assert first_update is not None
     try:
         await asyncio.wait_for(first_request_started.wait(), timeout=1)
         assert await controller.update("abc") is True
@@ -347,7 +354,6 @@ async def test_cancelled_flush_reschedules_concurrent_pending_update(
         if not first_update.done():
             first_update.cancel()
             await asyncio.gather(first_update, return_exceptions=True)
-        await task_manager.close()
 
 
 async def test_failed_immediate_flush_does_not_reschedule(
@@ -392,10 +398,8 @@ async def test_flush_completion_reschedules_text_arriving_at_boundary(
 
 async def test_end_without_text_uses_pending_and_cancels_delayed_flush(
     monkeypatch: pytest.MonkeyPatch,
+    local_task_manager: TaskManager,
 ) -> None:
-    from .conftest import FakeTaskManager
-
-    task_manager = FakeTaskManager(run_tasks=True)
     controller = make_controller(throttle_ms=300)
     controller._state = STATE_STREAMING
     controller._stream_msg_id = "stream"
@@ -403,7 +407,7 @@ async def test_end_without_text_uses_pending_and_cancels_delayed_flush(
     controller._last_full_text = "a"
     controller._last_flush_time = streaming_module.time.monotonic()
     controller._http_client.post = AsyncMock(return_value=make_response())
-    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: task_manager)
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: local_task_manager)
 
     assert await controller.update("ab") is True
     delayed_info = controller._delayed_flush_task
@@ -420,15 +424,13 @@ async def test_end_without_text_uses_pending_and_cancels_delayed_flush(
 
 async def test_end_does_not_reuse_index_of_in_flight_update(
     monkeypatch: pytest.MonkeyPatch,
+    local_task_manager: TaskManager,
 ) -> None:
     """延迟 flush 已发出 update 时，end 必须使用更大的 index。
 
     QQ 要求 index 严格递增：若 update 请求已发出但其 index 尚未回填，
     end 复用该 index 会被服务端拒绝（请求参数index需要递增）。
     """
-    from .conftest import FakeTaskManager
-
-    task_manager = FakeTaskManager(run_tasks=True)
     controller = make_controller(throttle_ms=300)
     controller._state = STATE_STREAMING
     controller._stream_msg_id = "stream"
@@ -448,12 +450,15 @@ async def test_end_does_not_reuse_index_of_in_flight_update(
         return make_response()
 
     controller._http_client.post = AsyncMock(side_effect=post)
-    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: task_manager)
+    monkeypatch.setattr(streaming_module, "get_task_manager", lambda: local_task_manager)
 
     assert await controller.update("ab") is True
     await asyncio.wait_for(update_reached_server.wait(), timeout=1)
 
-    end_task = asyncio.create_task(controller.end("ab"))
+    end_task = local_task_manager.create_task(
+        controller.end("ab"), name="test_streaming_end"
+    ).task
+    assert end_task is not None
     await asyncio.sleep(0)
     finish_update.set()
     assert await asyncio.wait_for(end_task, timeout=1) is True
@@ -551,7 +556,7 @@ async def test_rate_limiter_paces_shared_grants() -> None:
     assert list(limiter._grants) == pytest.approx([0.0, 0.02, 0.04])
 
 
-async def test_rate_limiter_wait_is_cancellable() -> None:
+async def test_rate_limiter_wait_is_cancellable(local_task_manager: TaskManager) -> None:
     entered_sleep = asyncio.Event()
 
     async def sleep(_delay: float) -> None:
@@ -564,7 +569,10 @@ async def test_rate_limiter_wait_is_cancellable() -> None:
         sleep=sleep,
     )
     await limiter.acquire()
-    task = asyncio.create_task(limiter.acquire())
+    task = local_task_manager.create_task(
+        limiter.acquire(), name="test_rate_limiter_acquire"
+    ).task
+    assert task is not None
     await entered_sleep.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

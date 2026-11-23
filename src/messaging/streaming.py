@@ -243,7 +243,7 @@ class StreamingController:
                 "Content-Type": "application/json",
             }
             if self._debug_log_outbound_payload:
-                logger.debug(f"流式 input_notify 请求体: url={url} body={body}")
+                logger.debug(f"流式 input_notify 请求摘要: fields={sorted(body)}")
             response = await self._http_client.post(
                 url, headers=headers, json=body, timeout=10.0
             )
@@ -284,7 +284,7 @@ class StreamingController:
             "Content-Type": "application/json",
         }
         if self._debug_log_outbound_payload:
-            logger.debug(f"流式 {operation} 请求体: url={url} body={body}")
+            logger.debug(f"流式 {operation} 请求摘要: fields={sorted(body)}")
         response = await self._http_client.post(
             url, headers=headers, json=body, timeout=30.0
         )
@@ -488,6 +488,10 @@ class StreamingController:
 
     async def end(self, text: str | None = None) -> bool:
         """发送 DONE；失败时保留状态，允许再次调用重试。"""
+        current_task = asyncio.current_task()
+        cancellation_baseline = (
+            current_task.cancelling() if current_task is not None else 0
+        )
         async with self._state_lock:
             if self._state == STATE_DONE:
                 return True
@@ -496,8 +500,8 @@ class StreamingController:
                     "end", "not_started", "流式会话尚未启动", retryable=False
                 )
                 return False
-            if self._state == STATE_FINALIZING:
-                candidate = self._final_text or self._last_full_text
+            if self._state == STATE_FINALIZING and self._final_text is not None:
+                candidate = self._final_text
                 if text is not None and text != candidate:
                     self.last_error = self._error(
                         "end",
@@ -514,27 +518,69 @@ class StreamingController:
                 return False
             if self._state == STATE_STREAMING:
                 self._state = STATE_FINALIZING
-            self._final_text = candidate
+            # 先停止接受更新，最终正文须等在途发送完成后复检再冻结。
             delayed_info = self._delayed_flush_task
 
-        if delayed_info and not delayed_info.is_done():
-            delayed_info.cancel()
+        parent_cancelled = False
+        if delayed_info is not None:
             delayed_task = delayed_info.task
-            if delayed_task is not None and delayed_task is not asyncio.current_task():
+            if delayed_task is not None and delayed_task is not current_task:
+                if not delayed_task.done() and not delayed_task.cancelling():
+                    delayed_info.cancel()
+                while not delayed_task.done():
+                    try:
+                        # 只观察本次 end 新增的父取消；不递归取消子任务。
+                        await asyncio.shield(delayed_task)
+                    except asyncio.CancelledError:
+                        if (
+                            current_task is not None
+                            and current_task.cancelling() > cancellation_baseline
+                        ):
+                            parent_cancelled = True
+                    except Exception:
+                        logger.warning(
+                            "流式 delayed flush 退出异常",
+                            exc_info=True,
+                        )
                 try:
-                    await delayed_task
+                    if delayed_task.cancelled():
+                        pass
+                    else:
+                        delayed_task.result()
                 except asyncio.CancelledError:
                     pass
+                except Exception:
+                    logger.warning(
+                        "流式 delayed flush 任务失败",
+                        exc_info=True,
+                    )
 
         async with self._state_lock:
-            self._delayed_flush_task = None
-            self._flush_pending = False
+            if self._delayed_flush_task is delayed_info:
+                self._delayed_flush_task = None
+                self._flush_pending = False
+        if parent_cancelled:
+            raise asyncio.CancelledError()
 
         async with self._send_lock:
             async with self._state_lock:
                 if self._state == STATE_DONE:
                     return True
-                final_text = self._final_text or self._last_full_text
+                if self._final_text is not None:
+                    # 另一并发 end 可能已提交正文；失败重试仍不能换文。
+                    if text is not None and text != self._final_text:
+                        self.last_error = self._error(
+                            "end",
+                            "final_content_locked",
+                            "流式终结重试不能修改首次提交的最终正文",
+                            retryable=False,
+                        )
+                        return False
+                    candidate = self._final_text
+                if not self._validate_prefix(candidate, "end"):
+                    return False
+                self._final_text = candidate
+                final_text = candidate
                 # 与 update 一致：发出前占用 index，服务端记录的值不会被后续请求复用
                 index = self._stream_index
                 self._stream_index += 1
