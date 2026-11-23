@@ -198,6 +198,10 @@ def _validate_upload_prepare(
     index_base = 0 if 0 in indices else 1
     if any((index - index_base) * block_size >= file_size for index in indices):
         raise RuntimeError("upload_prepare 响应异常: 分片偏移超出文件范围")
+    # 索引已去重并限制在文件范围内，数量相等才覆盖整个文件。
+    expected_parts = (file_size + block_size - 1) // block_size
+    if len(indices) != expected_parts:
+        raise RuntimeError("upload_prepare 响应异常: 分片列表不完整")
     return upload_id, block_size, parts, index_base
 
 

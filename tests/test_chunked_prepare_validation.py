@@ -152,3 +152,32 @@ async def test_valid_layout_keeps_exact_bytes_and_original_indices(
         )
     assert result["file_info"] == "ok"
     assert puts == {"/zero": b"abcd", "/one": b"e"}
+
+
+@pytest.mark.parametrize("indices", [[0], [1], [0, 2], [1, 3]])
+async def test_incomplete_prepare_never_uploads_or_merges_partial_file(
+    tmp_path: Path, scoped_tasks: TaskManager, indices: list[int],
+) -> None:
+    """Require all three chunks for both supported index bases before any PUT."""
+    path = tmp_path / "synthetic.bin"
+    path.write_bytes(b"abcdefghij")
+    response = prepare_response()
+    response["parts"] = [
+        {"index": index, "presigned_url": f"https://cos.test/part-{index}"} for index in indices
+    ]
+    requests: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Let any accidental partial upload appear successful to catch missing validation."""
+        requests.append((request.method, request.url.path))
+        if request.url.path.endswith("/upload_prepare"):
+            return httpx.Response(200, json=response)
+        return httpx.Response(200, json={"file_info": "synthetic"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(RuntimeError, match="upload_prepare.*分片.*不完整"):
+            await chunked.chunked_upload(
+                "https://api.test", AsyncMock(return_value="token"),
+                "group", "test-group", str(path), 2, client,
+            )
+    assert requests == [("POST", "/v2/groups/test-group/upload_prepare")]
