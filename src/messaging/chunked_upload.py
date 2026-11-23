@@ -10,8 +10,8 @@
 3. 所有分片完成后，调用完成文件上传接口 → 获取 file_info
 
 注意：分片之间并行上传，每个分片的"上传 + 完成"是串行的。
-分片 index 基数（0-based / 1-based）以 upload_prepare 响应中首个分片的
-index 值运行时判断，part_index 原样回传给 upload_part_finish。
+分片 index 基数（0-based / 1-based）根据 upload_prepare 响应是否包含
+index 0 运行时判断，part_index 原样回传给 upload_part_finish。
 """
 from __future__ import annotations
 
@@ -142,6 +142,63 @@ def _compute_file_hashes(file_path: str, file_size: int) -> dict[str, str]:
     md5_10m = md5_10m_hash.hexdigest() if need_10m else md5
 
     return {"md5": md5, "sha1": sha1, "md5_10m": md5_10m}
+
+
+def _upload_response_integer(value: Any, field: str) -> int:
+    """读取整数响应字段，不将布尔值或小数截断为合法整数。"""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise RuntimeError(f"upload_prepare 响应异常: {field} 不是整数")
+    try:
+        return int(value)
+    except ValueError:
+        raise RuntimeError(f"upload_prepare 响应异常: {field} 不是整数") from None
+
+
+def _validate_upload_prepare(
+    response: Any, file_size: int,
+) -> tuple[str, int, list[dict[str, Any]], int]:
+    """在任何 PUT 前校验整份响应，不在异常中输出上传标识或签名 URL。"""
+    if not isinstance(response, dict):
+        raise RuntimeError("upload_prepare 响应异常: 响应不是对象")
+    upload_id = response.get("upload_id")
+    if not isinstance(upload_id, str) or not upload_id.strip():
+        raise RuntimeError("upload_prepare 响应异常: upload_id 无效")
+    block_size = _upload_response_integer(response.get("block_size"), "block_size")
+    if block_size <= 0:
+        raise RuntimeError("upload_prepare 响应异常: block_size 必须为正数")
+    parts = response.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise RuntimeError("upload_prepare 响应异常: parts 必须为非空列表")
+
+    indices: list[int] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            raise RuntimeError("upload_prepare 响应异常: 分片不是对象")
+        index = _upload_response_integer(part.get("index"), "分片 index")
+        if index < 0:
+            raise RuntimeError("upload_prepare 响应异常: 分片 index 不能为负数")
+        presigned_url = part.get("presigned_url")
+        if not isinstance(presigned_url, str) or not presigned_url.strip():
+            raise RuntimeError("upload_prepare 响应异常: 分片缺少预签名地址")
+        try:
+            parsed_url = httpx.URL(presigned_url)
+        except httpx.InvalidURL:
+            raise RuntimeError("upload_prepare 响应异常: 分片预签名地址格式无效") from None
+        if (
+            parsed_url.scheme not in {"http", "https"}
+            or not parsed_url.host
+            or (parsed_url.port is not None and not 1 <= parsed_url.port <= 65535)
+        ):
+            raise RuntimeError("upload_prepare 响应异常: 分片预签名地址格式无效")
+        indices.append(index)
+    if len(set(indices)) != len(indices):
+        raise RuntimeError("upload_prepare 响应异常: 分片 index 重复")
+
+    # 不依赖列表顺序，仍兼容官方 0-based 与历史 1-based 响应。
+    index_base = 0 if 0 in indices else 1
+    if any((index - index_base) * block_size >= file_size for index in indices):
+        raise RuntimeError("upload_prepare 响应异常: 分片偏移超出文件范围")
+    return upload_id, block_size, parts, index_base
 
 
 async def _read_file_chunk(
@@ -501,9 +558,9 @@ async def chunked_upload(
             raise UploadDailyLimitExceededError(file_path, file_size, str(e))
         raise
 
-    upload_id = prepare_resp.get("upload_id", "")
-    block_size = int(prepare_resp.get("block_size", 0))
-    parts = prepare_resp.get("parts", [])
+    upload_id, block_size, parts, index_base = _validate_upload_prepare(
+        prepare_resp, file_size,
+    )
     # 官方文档将并发数放在嵌套对象 upload_config.concurrency，
     # 顶层 concurrency 仅作兼容旧响应结构
     upload_config = prepare_resp.get("upload_config", {})
@@ -515,14 +572,7 @@ async def chunked_upload(
     )
     concurrency = max(1, min(raw_concurrency, MAX_CONCURRENT_PARTS))
 
-    if not upload_id or not parts:
-        raise RuntimeError(f"upload_prepare 响应异常: {prepare_resp}")
-
     total_parts = len(parts)
-    # 服务端分片 index 的基数历史上存在 0-based（官方文档）与 1-based（旧实现）两种：
-    # 以首个分片的 index 值判断，1-based 时首个分片 index == 1，0-based 时为 0
-    first_index = int(parts[0].get("index", 0)) if parts else 0
-    index_base = 1 if first_index >= 1 else 0
     logger.info(
         f"上传准备完成: upload_id={upload_id}, block_size={_format_file_size(block_size)}, "
         f"parts={total_parts}, concurrency={concurrency}, index_base={index_base}"
