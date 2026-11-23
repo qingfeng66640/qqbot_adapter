@@ -153,13 +153,29 @@ async def test_repeated_offline_start_reconnect_send_and_stop_leave_no_resources
     """合成协议压力循环检验资源归零，不冒充真实平台长时间运行验收。"""
     runtime = offline_runtime
     plugin = plugin_module.QQBotAdapterPlugin(make_config(http={"retry_max_attempts": 0}))
-    adapter = plugin_module.QQBotAdapter(SimpleNamespace(send=AsyncMock()), plugin)
+    received: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    sink = SimpleNamespace(send=AsyncMock(side_effect=received.put_nowait))
+    adapter = plugin_module.QQBotAdapter(sink, plugin)
     for index in range(20):
         await adapter.on_adapter_loaded()
         assert await adapter.health_check()
         if index % 5 == 0:
             await adapter.reconnect()
             assert await adapter.health_check()
+        for event_type, target, author, identity_field in (
+            ("C2C_MESSAGE_CREATE", {}, {"user_openid": "same-id"}, "qq_user_openid"),
+            ("GROUP_AT_MESSAGE_CREATE", {"group_openid": "group"},
+             {"member_openid": "same-id"}, "qq_member_openid"),
+        ):
+            message_id = f"{event_type}-{index}"
+            runtime.sockets[-1].messages.put_nowait(json.dumps({
+                "op": 0, "s": 2, "t": event_type,
+                "d": {**target, "id": message_id, "author": author, "content": "synthetic loop"},
+            }))
+            envelope = await asyncio.wait_for(received.get(), timeout=1)
+            assert envelope["metadata"]["qq_event_id"] == message_id
+            assert envelope["metadata"][identity_field] == "same-id"
+            assert envelope["metadata"].get("qq_group_openid") == target.get("group_openid")
         result = await adapter._send_platform_message({
             "message_info": {"user_info": {"user_id": "user"}},
             "message_segment": {"type": "text", "data": "synthetic loop"},
@@ -169,3 +185,5 @@ async def test_repeated_offline_start_reconnect_send_and_stop_leave_no_resources
         assert_released(adapter, runtime)
     assert sum(request.url.path.endswith("/messages") for request in runtime.requests) == 20
     assert runtime.connect_calls == 24
+    assert sink.send.await_count == 40
+    assert received.empty()
