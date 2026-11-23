@@ -25,6 +25,8 @@ from websockets.asyncio.client import ClientConnection
 from src.app.plugin_system.api.log_api import get_logger
 from src.kernel.concurrency import TaskInfo, get_task_manager
 
+from .lifecycle import GatewayTermination, TerminationReason
+
 logger = get_logger("qqbot_adapter.gateway")
 
 # OpCode 常量
@@ -112,6 +114,7 @@ def _compute_fallback_intents(current: int) -> int:
 
 DispatchCallback = Callable[[str, dict[str, Any], int], Awaitable[None]]
 EventDispatchCallback = Callable[[str, dict[str, Any], int, str], Awaitable[None]]
+TerminationCallback = Callable[[GatewayTermination], None]
 
 
 class GatewayConnection:
@@ -136,6 +139,8 @@ class GatewayConnection:
         env: str = "sandbox",
         reconnect_interval: float = 5.0,
         max_reconnect_attempts: int = 0,
+        generation: int = 0,
+        on_termination: TerminationCallback | None = None,
     ) -> None:
         self._app_id = app_id
         self._token_provider = token_provider
@@ -146,14 +151,20 @@ class GatewayConnection:
         self._reconnect_interval = reconnect_interval
         self._max_reconnect_attempts = max_reconnect_attempts
         self._http_client = http_client
+        self._generation = generation
+        self._on_termination = on_termination
+        self._termination: GatewayTermination | None = None
 
         # 运行时状态
         self._ws: ClientConnection | None = None
+        self._ws_closed = False
         self._running = False
         # task_manager.create_task 返回 TaskInfo（封装 asyncio.Task），
         # 此处用 TaskInfo 类型注解；对外仍以 .cancel() / .is_done() 操作
         self._heartbeat_task: TaskInfo | None = None
         self._listen_task: TaskInfo | None = None
+        self._start_task: asyncio.Task[Any] | None = None
+        self._cleanup_task: TaskInfo | None = None
 
         # 会话状态（用于 Resume）
         self._session_id: str | None = None
@@ -170,10 +181,29 @@ class GatewayConnection:
         self._intent_history: list[int] = [intents]
 
     @property
+    def termination(self) -> GatewayTermination | None:
+        """返回已锁存的固定终态。"""
+        return self._termination
+
+    def _latch_termination(
+        self, reason: TerminationReason, close_code: int | None = None
+    ) -> None:
+        """在任何清理 await 前锁存本代终态并同步通知所有者。"""
+        if self._termination is not None:
+            return
+        termination = GatewayTermination(
+            reason=reason, close_code=close_code, generation=self._generation
+        )
+        self._termination = termination
+        if self._on_termination is not None:
+            self._on_termination(termination)
+
+    @property
     def is_connected(self) -> bool:
         """检查 WebSocket 是否已连接且认证通过"""
         return (
-            self._ws is not None
+            self._running
+            and self._ws is not None
             and self._ready_event.is_set()
         )
 
@@ -209,6 +239,13 @@ class GatewayConnection:
         """设置额外接收 Dispatch 外层事件 ID 的回调，替换旧回调。"""
         self._on_dispatch = callback
 
+    def set_termination_callback(
+        self, callback: TerminationCallback | None, generation: int
+    ) -> None:
+        """设置本代终态回调及 generation。"""
+        self._on_termination = callback
+        self._generation = generation
+
     async def _get_gateway_url(self) -> str:
         """获取 WebSocket 网关地址（带 fallback）。
 
@@ -227,17 +264,43 @@ class GatewayConnection:
             )
             response.raise_for_status()
             data = response.json()
+            if not isinstance(data, dict):
+                logger.warning("/gateway 返回格式无效，使用硬编码 WSS")
+                return fallback_wss
+
+            # 仅拒绝明确的非零业务码，不对未确认的字段格式作额外假设。
+            for field in ("code", "err_code"):
+                business_code = data.get(field)
+                if isinstance(business_code, str):
+                    try:
+                        business_code = int(business_code)
+                    except ValueError:
+                        continue
+                if (
+                    isinstance(business_code, (int, float))
+                    and not isinstance(business_code, bool)
+                    and business_code != 0
+                ):
+                    logger.warning(
+                        f"/gateway 返回业务错误 (business_code={business_code})，使用硬编码 WSS"
+                    )
+                    return fallback_wss
 
             url = data.get("url", "")
-            if url:
-                logger.info(f"获取网关地址成功: {url}")
+            if isinstance(url, str) and url.strip():
+                logger.info("获取网关地址成功")
                 return url
 
-            logger.warning(f"/gateway 返回为空，使用硬编码 WSS {fallback_wss}")
+            logger.warning("/gateway 未返回有效地址，使用硬编码 WSS")
             return fallback_wss
 
+        except httpx.HTTPStatusError as e:
+            logger.warning(
+                f"/gateway 调用失败 (status={e.response.status_code})，使用硬编码 WSS"
+            )
+            return fallback_wss
         except Exception as e:
-            logger.warning(f"/gateway 调用失败 ({e})，使用硬编码 WSS {fallback_wss}")
+            logger.warning(f"/gateway 调用失败 (error_type={type(e).__name__})，使用硬编码 WSS")
             return fallback_wss
 
     async def connect(self) -> None:
@@ -258,6 +321,7 @@ class GatewayConnection:
             max_size=32 * 1024 * 1024,
             ping_interval=None,  # 自行管理心跳
         )
+        self._ws_closed = False
         logger.info("WebSocket 连接已建立")
 
         # 启动监听循环（使用 task_manager 管理任务）
@@ -265,54 +329,72 @@ class GatewayConnection:
         self._listen_task = tm.create_task(self._listen_loop(), name="qqbot_gateway_listen")
 
     async def start(self) -> None:
-        """启动网关连接（含自动重连逻辑）"""
+        """启动唯一网关生命周期，并在每轮连接和最终退出时收束资源。"""
+        if self._start_task is not None or self._cleanup_task is not None:
+            return
+        self._start_task = asyncio.current_task()
+        self._ready_event.clear()
         self._running = True
         attempt = 0
 
-        while self._running:
-            try:
-                await self.connect()
-                # connect() 内部启动了 _listen_loop，等待它结束
-                # task_manager.create_task 返回 TaskInfo，需取 .task 拿到 asyncio.Task
-                listen_task = self._listen_task.task if self._listen_task else None
-                if listen_task is not None:
-                    try:
-                        await listen_task
-                    except asyncio.CancelledError:
+        try:
+            while self._running:
+                try:
+                    await self.connect()
+                    if not self._running:
                         break
-                    finally:
-                        if self._running:
-                            self._ready_event.clear()
-                            self._ws = None
+                    listen_task = self._listen_task.task if self._listen_task else None
+                    if listen_task is not None:
+                        # 统一由清理任务取消 listener，避免父任务重复取消打断其 finalizer。
+                        await asyncio.shield(listen_task)
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    logger.error("网关连接异常", exc_info=True)
+                finally:
+                    if self._running:
+                        attempt += 1
+                        if (
+                            self._max_reconnect_attempts > 0
+                            and attempt > self._max_reconnect_attempts
+                        ):
+                            self._latch_termination(
+                                TerminationReason.RETRY_EXHAUSTED
+                            )
+                            self._running = False
+                            logger.error(
+                                f"已达到最大重连次数 {self._max_reconnect_attempts}，停止重连"
+                            )
+                    await self._cleanup_connection()
 
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.error("网关连接异常", exc_info=True)
+                if not self._running:
+                    break
 
-            # 判断是否需要重连
-            if not self._running:
-                break
-
-            attempt += 1
-            if self._max_reconnect_attempts > 0 and attempt > self._max_reconnect_attempts:
-                logger.error(f"已达到最大重连次数 {self._max_reconnect_attempts}，停止重连")
-                break
-
-            # 指数退避 + jitter: min(30s, base * 2^min(attempt-1,5)) + random(0, base/2)
-            # base 由 config.connection.reconnect_interval 控制（默认 5s，配置 ge=1.0 保证 >0）
-            base = self._reconnect_interval
-            wait_time = min(30.0, base * (2 ** min(attempt - 1, 5))) + random.uniform(0, base / 2)
-            logger.info(f"将在 {wait_time} 秒后重连（第 {attempt} 次）...")
-            await asyncio.sleep(wait_time)
+                # 指数退避 + jitter，保持既有重连次数和延迟策略。
+                base = self._reconnect_interval
+                wait_time = min(30.0, base * (2 ** min(attempt - 1, 5))) + random.uniform(0, base / 2)
+                logger.info(f"将在 {wait_time} 秒后重连（第 {attempt} 次）...")
+                await asyncio.sleep(wait_time)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._running = False
+            self._ready_event.clear()
+            try:
+                await self._cleanup_connection()
+            finally:
+                self._start_task = None
 
     async def _close_current_ws(self) -> None:
         """关闭当前 WebSocket，但保留引用供重连流程使用。"""
         ws = self._ws
         if ws is None:
             return
+        if self._ws_closed:
+            return
         try:
             await ws.close()
+            self._ws_closed = True
         except Exception:
             logger.debug("关闭当前 WebSocket 时出错", exc_info=True)
 
@@ -321,54 +403,139 @@ class GatewayConnection:
         ws = self._ws
         if ws is None:
             return
-        try:
-            await ws.close()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.debug("关闭并丢弃 WebSocket 时出错", exc_info=True)
+        if not self._ws_closed:
+            try:
+                await ws.close()
+                self._ws_closed = True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("关闭并丢弃 WebSocket 时出错", exc_info=True)
         if self._ws is ws:
             self._ws = None
+            self._ws_closed = False
 
-    async def stop(self) -> None:
-        """停止网关连接"""
-        self._running = False
+    @staticmethod
+    async def _wait_lifecycle_task(task: asyncio.Task[Any]) -> None:
+        """等待生命周期任务完成；调用方重复取消不向清理操作传播。"""
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    cancelled = True
+        if not task.cancelled():
+            task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _cleanup_resources(self, caller: asyncio.Task[Any] | None) -> None:
+        """仅回收本连接的子任务和 socket，保留会话信息供 Resume 使用。"""
+        heartbeat, listener = self._heartbeat_task, self._listen_task
+        try:
+            for info in (heartbeat, listener):
+                if info is None or info.task is caller:
+                    continue
+                if not info.is_done() and (info.task is None or not info.task.cancelling()):
+                    info.cancel()
+            for info in (heartbeat, listener):
+                if info is None or info.task is None or info.task is caller:
+                    continue
+                try:
+                    await info.task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.debug("网关子任务退出时出错", exc_info=True)
+        finally:
+            try:
+                await self._discard_ws()
+            finally:
+                if self._heartbeat_task is heartbeat:
+                    self._heartbeat_task = None
+                if self._listen_task is listener:
+                    self._listen_task = None
+                self._ready_event.clear()
+
+    async def _cleanup_connection(self) -> None:
+        """合并并发清理请求，避免自等待及二次取消中断异步关闭。"""
         self._ready_event.clear()
+        caller = asyncio.current_task()
+        if self._cleanup_task is not None:
+            # 被清理的子任务可能在 finalizer 中再次 stop；不能反向等待清理者。
+            if any(
+                info is not None and info.task is caller
+                for info in (self._heartbeat_task, self._listen_task)
+            ):
+                return
+        else:
+            if self._ws is None and self._heartbeat_task is None and self._listen_task is None:
+                return
+            self._cleanup_task = get_task_manager().create_task(
+                self._cleanup_resources(caller), name="qqbot_gateway_cleanup",
+            )
+        cleanup = self._cleanup_task
+        assert cleanup.task is not None
+        try:
+            await self._wait_lifecycle_task(cleanup.task)
+        finally:
+            if cleanup.is_done() and self._cleanup_task is cleanup:
+                self._cleanup_task = None
 
-        # 取消心跳
-        if self._heartbeat_task and not self._heartbeat_task.is_done():
-            self._heartbeat_task.cancel()
-            heartbeat_task = self._heartbeat_task.task
-            if heartbeat_task is not None:
-                try:
-                    await heartbeat_task
-                except asyncio.CancelledError:
-                    pass
-            self._heartbeat_task = None
-
-        # 取消监听
-        if self._listen_task and not self._listen_task.is_done():
-            self._listen_task.cancel()
-            listen_task = self._listen_task.task
-            if listen_task is not None:
-                try:
-                    await listen_task
-                except asyncio.CancelledError:
-                    pass
-            self._listen_task = None
-
-        await self._discard_ws()
-
+    async def stop(
+        self, *, wait_for_lifecycle: bool = True, latch_requested: bool = False
+    ) -> None:
+        """停止网关；资源阶段可跳过派发链，完整停止才等待生命周期退栈。"""
+        if latch_requested:
+            self._latch_termination(TerminationReason.REQUESTED_STOP)
+        self._running = False
+        # Wake a startup wait_ready caller; is_connected remains false while stopped.
+        self._ready_event.set()
+        caller = asyncio.current_task()
+        if not wait_for_lifecycle:
+            heartbeat = self._heartbeat_task
+            if heartbeat is not None and heartbeat.task is not caller:
+                if not heartbeat.is_done() and heartbeat.task is not None and not heartbeat.task.cancelling():
+                    heartbeat.cancel()
+                if heartbeat.task is not None:
+                    await self._wait_lifecycle_task(heartbeat.task)
+            starter = self._start_task
+            if (
+                self._listen_task is None
+                and starter is not None
+                and starter is not caller
+                and not starter.done()
+                and not starter.cancelling()
+            ):
+                starter.cancel()
+            await self._close_current_ws()
+            return
+        from_child = any(
+            info is not None and info.task is caller
+            for info in (self._heartbeat_task, self._listen_task)
+        )
+        starter = self._start_task
+        if starter is not None and starter is not caller and not starter.done():
+            if not starter.cancelling():
+                starter.cancel()
+        try:
+            await self._cleanup_connection()
+        finally:
+            # start 的 finally 会加入同一个清理任务；子任务不能反向等待 start。
+            if starter is not None and starter is not caller and not from_child:
+                await self._wait_lifecycle_task(starter)
         logger.info("网关连接已停止")
 
     async def _listen_loop(self) -> None:
-        """WebSocket 消息监听循环。"""
+        """监听当前连接，并在接收结束后按该连接的关闭码决定恢复方式。"""
+        ws = self._ws
         try:
-            if self._ws is None:
+            if ws is None:
                 # stop() 并发清空 _ws 时不应进入此处，但防御性检查避免 AttributeError
                 logger.warning("_listen_loop 启动时 _ws 已为 None")
                 return
-            async for raw in self._ws:
+            async for raw in ws:
                 if not self._running:
                     break
                 try:
@@ -380,10 +547,14 @@ class GatewayConnection:
                     logger.error("处理网关消息异常", exc_info=True)
         except asyncio.CancelledError:
             raise
-        except websockets.exceptions.ConnectionClosed as e:
-            logger.warning(f"WebSocket 连接已关闭: code={e.code} reason={e.reason}")
+        except websockets.exceptions.ConnectionClosed:
+            pass  # 在接收结束后读取 ws.close_code，不记录可能含敏感数据的 reason。
         except Exception:
             logger.error("WebSocket 监听循环异常", exc_info=True)
+
+        # stop/cancel 不参与恢复决策，也不能借用另一轮连接的关闭码。
+        if self._running and ws is not None and self._ws is ws:
+            self._handle_close_code(getattr(ws, "close_code", None))
 
     async def _handle_payload(self, payload: Any) -> None:
         """按 OpCode 分发处理网关消息。"""
@@ -532,44 +703,47 @@ class GatewayConnection:
         await self._close_current_ws()
 
     async def _handle_invalid_session(self) -> None:
-        """处理 OpCode 9 Invalid Session。
+        """OP9 只使会话失效；关闭当前连接，由原重连退避重新 Identify。
 
-        区分两种情况：
-        - 有 prior session_id：曾经鉴权成功过，可能是 session 过期，
-          清除 session 后重新 Identify（session_lost）
-        - 无 prior session_id：从未成功鉴权，可能是 intents 无权限，
-          尝试降级 intents 后重试（auth_fail）
+        OP9 本身不能证明 intents 无权限。关闭握手完成后，listener 才能
+        读取同一连接的数值关闭码；等待仍受 socket close_timeout/stop 约束。
         """
-        if self._session_id:
-            # 曾成功鉴权 → session 过期，清除状态重新 Identify
-            session_preview = (
-                self._session_id[:16] + "..."
-                if len(self._session_id) > 16
-                else self._session_id
-            )
-            logger.warning(f'会话无效（曾有 session_id={session_preview}），清除会话状态后重新 Identify')
+        self._session_id = None
+        self._last_seq = None
+        self._ready_event.clear()
+        logger.warning("网关会话无效 (op=9 action=reidentify)")
+        await self._close_current_ws()
+
+    def _handle_close_code(self, code: object) -> None:
+        """只按明确数值关闭码分类，不从 OP9 或远端 reason 推断权限。"""
+        if not isinstance(code, int) or isinstance(code, bool):
+            logger.warning("WebSocket 连接结束 (code=unknown action=reconnect)")
+            return
+        code = int(code)  # 接受 websockets CloseCode (IntEnum)，拒绝 bool 伪码。
+        if code in (4006, 4007, 4013, 4014) or 4900 <= code <= 4913:
             self._session_id = None
             self._last_seq = None
             self._ready_event.clear()
-            await self._send_identify()
-        else:
-            # 从未成功鉴权 → 尝试 intents 降级
-            logger.error(f'鉴权失败！当前 intents={self._intents} ({_describe_intents(self._intents)})')
+
+        if code in (4013, 4014):
             fallback = _compute_fallback_intents(self._intents)
             if fallback and fallback != self._intents:
-                logger.warning(f'intents 降级: {self._intents} → {fallback} (移除: {_describe_intents(self._intents ^ fallback)})')
                 self._intents = fallback
                 self._intent_history.append(fallback)
-                # 断开当前连接，让重连逻辑用新的 intents 重新连接
-                await self._handle_reconnect()
+                logger.warning(f"WebSocket 连接结束 (code={code} action=intent_fallback)")
             else:
-                logger.error(
-                    "所有 intents 均不可用，机器人可能未上线或无权限。"
-                    " 请检查 QQ 开放平台的应用状态和 intents 订阅配置。"
-                )
-                # 停止重连：关闭当前连接并丢弃引用
+                self._latch_termination(TerminationReason.INTENT_EXHAUSTED, code)
                 self._running = False
-                await self._discard_ws()
+                logger.error(f"WebSocket 连接结束 (code={code} action=intent_exhausted)")
+        elif code in (4001, 4002, 4010, 4011, 4012, 4914, 4915):
+            self._latch_termination(TerminationReason.FATAL_CLOSE, code)
+            self._running = False
+            logger.error(f"WebSocket 连接结束 (code={code} action=fatal_close)")
+        elif code in (4006, 4007) or 4900 <= code <= 4913:
+            logger.warning(f"WebSocket 连接结束 (code={code} action=reidentify)")
+        else:
+            # 包含允许 Resume 的 4009；未知码沿用原重连上限和退避策略。
+            logger.warning(f"WebSocket 连接结束 (code={code} action=reconnect)")
 
     async def _send_identify(self) -> None:
         """发送 OpCode 2 Identify"""

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 
 import httpx
@@ -25,11 +26,12 @@ class TokenManager:
     利用 QQ API 的特性：在 token 过期前 60 秒内申请新 token，
     新旧两个 token 可共存使用。
 
-    并发安全：所有 token 状态变更（fetch_token / ensure_token / _refresh_loop 内的刷新）
-    均在 `_refresh_lock` 保护下进行，确保同一时刻只有一个协程发起 token endpoint 请求。
+    并发安全：start / ensure_token / _refresh_loop 在 `_refresh_lock` 保护下刷新，
+    fetch_token 本身不持锁，直接调用时由调用方负责串行化。
     """
 
     def __init__(self, app_id: str, app_secret: str, http_client: httpx.AsyncClient) -> None:
+        """保存凭据和共享 HTTP 客户端，初始化刷新及生命周期锁。"""
         self._app_id = app_id
         self._app_secret = app_secret
         self._http_client = http_client
@@ -40,6 +42,8 @@ class TokenManager:
         # 并发刷新锁：所有 token 状态变更（读-改-写）均在此锁保护下进行，
         # 防止 _refresh_loop 与 ensure_token 并发触发 fetch_token
         self._refresh_lock = asyncio.Lock()
+        # 串行化启动和停止，避免并发 start 创建多个刷新任务。
+        self._lifecycle_lock = asyncio.Lock()
 
     @property
     def access_token(self) -> str:
@@ -75,33 +79,35 @@ class TokenManager:
             response.raise_for_status()
             data = response.json()
 
-            token = data.get("access_token", "")
-            expires_in_raw = data.get("expires_in", 7200)
-            try:
+            if not isinstance(data, dict):
+                raise ValueError("token 响应必须是对象")
+            token = data.get("access_token")
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError("access_token 必须是非空字符串")
+
+            expires_in_raw = data.get("expires_in")
+            if isinstance(expires_in_raw, str) and expires_in_raw.isascii() and expires_in_raw.isdecimal():
                 expires_in = int(expires_in_raw)
-            except (TypeError, ValueError):
-                # API 返回 null / 缺失 / 非数字字符串时回退到默认值
-                expires_in = 7200
-
-            if not token:
-                # 不打印完整响应 data（可能含敏感字段），仅记录原因
-                raise RuntimeError("获取 access_token 失败：响应中没有 access_token")
-
-            self._access_token = token
-            self._expires_at = time.time() + expires_in
-
-            logger.info(
-                f"QQ Bot access_token 获取成功，有效期 {expires_in} 秒，"
-                f"将在 {time.strftime('%H:%M:%S', time.localtime(self._expires_at))} 过期"
-            )
-            return token
+            elif type(expires_in_raw) is int:
+                expires_in = expires_in_raw
+            else:
+                raise ValueError("expires_in 必须是正整数秒数")
+            if expires_in <= 0:
+                raise ValueError("expires_in 必须是正整数秒数")
+            expires_at = time.time() + expires_in
+            if not math.isfinite(expires_at):
+                raise ValueError("到期时间无法表示")
 
         except httpx.HTTPStatusError as e:
-            # 不拼入完整 response.text（可能含内部 trace / 敏感字段），仅记状态码
-            raise RuntimeError(f"获取 access_token HTTP 错误 (status={e.response.status_code})") from e
-        except Exception as e:
-            # 保留异常消息以便排查（TypeError 等异常消息本身不含敏感字段）
-            raise RuntimeError(f"获取 access_token 失败: {type(e).__name__}: {e}") from e
+            # 只保留状态码，异常链中的 URL、响应及网络错误也可能含秘密。
+            raise RuntimeError(f"获取 access_token HTTP 错误 (status={e.response.status_code})") from None
+        except Exception:
+            raise RuntimeError("获取 access_token 失败：请求或响应无效") from None
+
+        # 所有校验和到期时间计算成功后再提交，畸形响应不得覆盖可用缓存。
+        self._access_token, self._expires_at = token, expires_at
+        logger.info(f"QQ Bot access_token 获取成功，有效期 {expires_in} 秒")
+        return token
 
     async def _refresh_loop(self) -> None:
         """后台 token 刷新循环。
@@ -111,27 +117,24 @@ class TokenManager:
         """
         while self._running:
             try:
-                wait_time: float | None = None
                 async with self._refresh_lock:
-                    if not self._access_token:
-                        # 首次获取
+                    remaining = self._expires_at - time.time()
+                    if not self._access_token or remaining <= REFRESH_BEFORE_EXPIRY:
                         await self.fetch_token()
-                        continue
                     remaining = self._expires_at - time.time()
                     if remaining <= REFRESH_BEFORE_EXPIRY:
-                        logger.info(f"Token 即将过期（剩余 {remaining} 秒），正在刷新...")
-                        await self.fetch_token()
-                        continue
-                    wait_time = max(remaining - REFRESH_BEFORE_EXPIRY, 1)
+                        # 短期响应按剩余时间的一半退避（1–30 秒），不连续打端点。
+                        wait_time = max(min(remaining / 2, 30), 1)
+                    else:
+                        wait_time = max(remaining - REFRESH_BEFORE_EXPIRY, 1)
                     logger.debug(f"距离 token 刷新还有 {wait_time} 秒")
 
-                if wait_time is not None:
-                    await asyncio.sleep(wait_time)
+                await asyncio.sleep(wait_time)
 
             except asyncio.CancelledError:
                 break
             except Exception:
-                logger.error("Token 刷新失败，30 秒后重试", exc_info=True)
+                logger.error("Token 刷新失败，30 秒后重试")
                 # stop() 期间不阻塞 30s：先检查 _running，再用短轮询等待
                 if not self._running:
                     break
@@ -142,34 +145,52 @@ class TokenManager:
                     await asyncio.sleep(1)
 
     async def start(self) -> None:
-        """启动 token 管理器（获取首个 token 并启动后台刷新）"""
-        self._running = True
+        """幂等启动；初次获取失败或取消时不进入运行状态。"""
+        async with self._lifecycle_lock:
+            if self._running:
+                return
 
-        # 先获取首个 token（持锁，与 _refresh_loop 一致）
-        async with self._refresh_lock:
-            await self.fetch_token()
+            # 首次获取成功后才进入运行状态；取消和失败均释放两把锁。
+            async with self._refresh_lock:
+                await self.fetch_token()
 
-        # 启动后台刷新任务（纳入 task_manager 统一管理，便于 WatchDog 监控）
-        tm = get_task_manager()
-        self._refresh_task = tm.create_task(
-            self._refresh_loop(),
-            name="qqbot_token_refresh",
-        )
-        logger.info("Token 管理器已启动")
+            tm = get_task_manager()
+            refresh = self._refresh_loop()
+            self._running = True
+            try:
+                self._refresh_task = tm.create_task(refresh, name="qqbot_token_refresh")
+            except BaseException:
+                self._running = False
+                refresh.close()
+                raise
+            logger.info("Token 管理器已启动")
 
     async def stop(self) -> None:
-        """停止 token 管理器"""
-        self._running = False
-        if self._refresh_task and not self._refresh_task.is_done():
-            self._refresh_task.cancel()
-            refresh_task = self._refresh_task.task
-            if refresh_task is not None:
-                try:
-                    await refresh_task
-                except asyncio.CancelledError:
-                    pass
-            self._refresh_task = None
-        logger.info("Token 管理器已停止")
+        """停止并回收刷新任务；不关闭调用方持有的共享 HTTP 客户端。"""
+        async with self._lifecycle_lock:
+            self._running = False
+            info, self._refresh_task = self._refresh_task, None
+            parent_cancelled = False
+            if info is not None:
+                task = info.task
+                if not info.is_done() and (task is None or not task.cancelling()):
+                    info.cancel()
+                if task is not None:
+                    current = asyncio.current_task()
+                    while not task.done():
+                        try:
+                            # 等待HTTP请求释放资源；调用方取消不能再次打断刷新任务。
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            if current is not None and current.cancelling():
+                                parent_cancelled = True
+                        except Exception:
+                            break
+                    if not task.cancelled() and task.exception() is not None:
+                        logger.error("Token 刷新任务已异常结束")
+            logger.info("Token 管理器已停止")
+            if parent_cancelled:
+                raise asyncio.CancelledError()
 
     async def ensure_token(self) -> str:
         """确保有一个有效的 token，必要时刷新。

@@ -27,6 +27,19 @@ from src.kernel.concurrency import TaskInfo, get_task_manager
 from .config import QQBotAdapterConfig
 from .services.qqbot_service import QQBotService
 from .src.gateway import GatewayConnection
+from .src.lifecycle import (
+    BLOCKING_TERMINATIONS,
+    AllocationLease,
+    current_dispatch_scope,
+    detach_dispatch_scope,
+    enter_dispatch_scope,
+    leave_dispatch_scope,
+    LifecyclePhase,
+    GatewayTermination,
+    ShutdownOperation,
+    new_shutdown_operation,
+    restore_dispatch_scope,
+)
 from .src.handlers.inbound import MessageHandler
 from .src.handlers.outbound import SendHandler
 from .src.token_manager import TokenManager
@@ -55,9 +68,9 @@ class QQBotAdapter(BaseAdapter):
     完全自定义传输层，不依赖 mofox_wire 的自动传输。
     """
 
-    adapter_name = "qqbot_adapter"
+    name = "qqbot_adapter"
     adapter_version = "1.8.0"
-    adapter_description = "QQ 官方机器人适配器（小龙虾 Bot），基于 WebSocket OpCode 网关协议"
+    description = "QQ 官方机器人适配器（小龙虾 Bot），基于 WebSocket OpCode 网关协议"
     platform = "qq"
 
     def __init__(self, core_sink: CoreSink, plugin: QQBotAdapterPlugin | None = None, **kwargs: Any) -> None:
@@ -78,8 +91,34 @@ class QQBotAdapter(BaseAdapter):
         self._send_handler: SendHandler | None = None
         self._gateway_task: TaskInfo | None = None
         self._reconnect_lock = asyncio.Lock()
+        self._startup_lease: AllocationLease | None = None
+        self._stopped_health_task: TaskInfo | None = None
+        self._load_epoch = 0
+        self._gateway_generation = 0
         # 共享 HTTP 客户端：所有组件复用同一连接池，启用 keep-alive + HTTP/2
         self._http_client: httpx.AsyncClient | None = None
+
+    async def start(self) -> None:
+        """在保留 BaseAdapter 副作用的同时持有完整启动租约。"""
+        plugin = cast(QQBotAdapterPlugin, self.plugin)
+        lease = await plugin.begin_allocation(self)
+        self._startup_lease = lease
+        try:
+            await super().start()
+        except BaseException:
+            await plugin.finish_allocation(lease, success=False)
+            self._startup_lease = None
+            raise
+        else:
+            await plugin.finish_allocation(lease, success=True)
+            self._startup_lease = None
+            self._stopped_health_task = self._health_check_task_info
+
+    async def stop(self) -> None:
+        """保留 BaseAdapter 停止副作用并记录其健康任务所有权。"""
+        if self._health_check_task_info is not None:
+            self._stopped_health_task = self._health_check_task_info
+        await super().stop()
 
     # ============ 公共访问器（供 QQBotService 等外部组件使用） ============
 
@@ -99,24 +138,46 @@ class QQBotAdapter(BaseAdapter):
         return self._token_mgr
 
     async def on_adapter_loaded(self) -> None:
-        """适配器加载时的初始化。
+        """准备协议资源；直接调用时也建立完整启动租约。"""
+        if self.plugin is None or not self.plugin.config:
+            raise RuntimeError("QQ Bot 适配器启动失败：缺少插件配置")
+        plugin = cast(QQBotAdapterPlugin, self.plugin)
+        lease = self._startup_lease
+        owned_lease = lease is None
+        if owned_lease:
+            lease = await plugin.begin_allocation(self)
+            self._startup_lease = lease
+        assert lease is not None
+        async with self._reconnect_lock:
+            if self._http_client is not None:
+                if owned_lease:
+                    await plugin.finish_allocation(lease, success=False)
+                raise RuntimeError("QQ Bot 适配器已启动，不能重复加载")
+            try:
+                await self._load_adapter()
+            except BaseException:
+                await plugin.finish_allocation(lease, success=False)
+                self._startup_lease = None
+                try:
+                    await plugin.request_stop(self)
+                except BaseException:
+                    logger.error("启动失败后的资源回滚失败", exc_info=True)
+                raise
+            finally:
+                if owned_lease and not lease.done.done():
+                    await plugin.finish_allocation(lease, success=True)
+                if owned_lease:
+                    self._startup_lease = None
 
-        1. 校验配置
-        2. 创建 TokenManager 并获取首个 token
-        3. 创建 GatewayConnection 并开始监听
-        4. 设置 Dispatch 回调 → 父类 AdapterBase.on_platform_message() 处理
-        5. 网关 READY 后绑定到 Plugin，供 Service 组件访问
-        """
+    async def _load_adapter(self) -> None:
+        """创建 Token、消息处理器和带运行代次的 Gateway。"""
         logger.info("QQ Bot 适配器正在启动...")
-
         if not self.plugin or not self.plugin.config:
             raise RuntimeError("QQ Bot 适配器启动失败：缺少插件配置")
 
         plugin = cast(QQBotAdapterPlugin, self.plugin)
         config = cast(QQBotAdapterConfig, plugin.config)
         _validate_bot_identity(config)
-
-        # 创建共享 HTTP 客户端（启用 keep-alive + HTTP/2，所有组件复用）
         http_cfg = config.http
         self._http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(http_cfg.request_timeout, connect=http_cfg.connect_timeout),
@@ -128,15 +189,13 @@ class QQBotAdapter(BaseAdapter):
             http2=http_cfg.http2,
             trust_env=False,
         )
-
-        # 创建 Token 管理器
         token_mgr = TokenManager(
             config.bot.app_id, config.bot.app_secret, http_client=self._http_client,
         )
         self._token_mgr = token_mgr
         await token_mgr.start()
-
-        # 创建发送处理器
+        if not plugin.allocation_active(self):
+            raise RuntimeError("QQ Bot 适配器启动已被停止请求撤销")
         self._send_handler = SendHandler(
             token_provider=token_mgr,
             http_client=self._http_client,
@@ -154,13 +213,11 @@ class QQBotAdapter(BaseAdapter):
             streaming_update_interval_ms=config.features.streaming_update_interval_ms,
             streaming_content_type=config.features.streaming_content_type,
         )
-
-        # 创建消息处理器
-        self._message_handler = MessageHandler(
-            http_client=self._http_client,
-        )
-
-        # 创建网关连接
+        self._message_handler = MessageHandler(http_client=self._http_client)
+        if not plugin.allocation_active(self):
+            raise RuntimeError("QQ Bot 适配器启动已被停止请求撤销")
+        generation = plugin.next_gateway_generation()
+        epoch, owner = self._load_epoch, plugin
         gateway = GatewayConnection(
             app_id=config.bot.app_id,
             token_provider=token_mgr.ensure_token,
@@ -170,76 +227,160 @@ class QQBotAdapter(BaseAdapter):
             env=config.connection.env,
             reconnect_interval=config.connection.reconnect_interval,
             max_reconnect_attempts=config.connection.max_reconnect_attempts,
+            generation=generation,
+            on_termination=lambda termination: plugin.on_gateway_termination(
+                epoch, termination
+            ),
         )
         self._gateway = gateway
 
-        # Dispatch 回调：QQ 事件 → 父类 AdapterBase.on_platform_message()
-        # 父类的 async on_platform_message 流程：
-        #   from_platform_message(raw) → core_sink.send(envelope)
-        # 不需要重写 on_platform_message，父类已正确实现。
         async def on_dispatch(t: str, d: dict[str, Any], s: int, event_id: str) -> None:
-            raw = {"t": t, "d": d, "s": s, "id": event_id}
-            await self.on_platform_message(raw)
+            """Mark the real listener-originated callback as a temporary scope."""
+            scope, token = enter_dispatch_scope(
+                owner, epoch, generation, asyncio.current_task()
+            )
+            try:
+                await self.on_platform_message({"t": t, "d": d, "s": s, "id": event_id})
+            finally:
+                leave_dispatch_scope(scope, token)
 
         gateway.set_event_dispatch_callback(on_dispatch)
-
-        # 启动网关连接（在后台异步运行，使用 task_manager 管理）
-        tm = get_task_manager()
-        self._gateway_task = tm.create_task(
+        self._gateway_task = get_task_manager().create_task(
             gateway.start(), name="qqbot_gateway"
         )
-
-        # 等待 READY
         if await gateway.wait_ready(timeout=30.0):
+            if not plugin.allocation_active(self):
+                raise RuntimeError("QQ Bot 适配器启动已被停止请求撤销")
             plugin.bind_adapter(self)
             logger.info("QQ Bot 适配器已就绪")
         else:
-            logger.error("QQ Bot 适配器启动超时：未在 30 秒内收到 READY")
+            raise RuntimeError("QQ Bot 适配器启动超时：未在 30 秒内收到 READY")
+
+    async def _standalone_release(self) -> None:
+        """为无插件单元替身完成局部资源清理，不参与生产生命周期。"""
+        info = self._gateway_task
+        if info is not None and not info.is_done():
+            info.cancel()
+        task = info.task if info is not None else None
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning("网关任务退出时抛出异常", exc_info=True)
+        if self._gateway is not None:
+            await self._gateway.stop()
+        if self._token_mgr is not None:
+            await self._token_mgr.stop()
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._gateway = None
+        self._gateway_task = None
+        self._token_mgr = None
+        self._message_handler = None
+        self._send_handler = None
+        self._http_client = None
 
     async def on_adapter_unloaded(self) -> None:
-        """适配器卸载时清理资源并解除 Plugin 绑定。"""
-        logger.info("QQ Bot 适配器正在关闭...")
+        """请求同一运行代次的共享停止操作。"""
+        if self.plugin is None:
+            await self._standalone_release()
+            return
+        plugin = cast(QQBotAdapterPlugin, self.plugin)
+        await plugin.request_stop(self)
 
-        try:
-            if self._gateway:
-                try:
-                    await self._gateway.stop()
-                except Exception:
-                    logger.warning("网关停止异常", exc_info=True)
+    async def _release_resources(self) -> None:
+        """兼容旧内部入口，统一转到插件根停止协调器。"""
+        plugin = cast(QQBotAdapterPlugin, self.plugin)
+        await plugin.request_stop(self)
 
-            if self._gateway_task and not self._gateway_task.is_done():
-                self._gateway_task.cancel()
-                gateway_task = self._gateway_task.task
-                if gateway_task is not None:
-                    try:
-                        await gateway_task
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception:
-                        logger.warning("网关任务取消时抛出异常", exc_info=True)
+    async def _close_resources(self) -> None:
+        """只关闭本代资源，不等待派发 listener 或 Gateway starter。"""
+        errors: list[BaseException] = []
+        gateway = self._gateway
+        if gateway is not None:
+            try:
+                await gateway.stop(
+                    wait_for_lifecycle=False, latch_requested=True
+                )
+            except BaseException as exc:
+                errors.append(exc)
 
-            if self._token_mgr:
-                try:
-                    await self._token_mgr.stop()
-                except Exception:
-                    logger.warning("TokenManager 停止异常", exc_info=True)
+        gateway_info = self._gateway_task
+        gateway_task = gateway_info.task if gateway_info is not None else None
+        gateway_owner = gateway._start_task if gateway is not None else None
+        if (
+            gateway_task is not None
+            and gateway_task is not gateway_owner
+            and not gateway_task.done()
+            and not gateway_task.cancelling()
+        ):
+            gateway_info.cancel()
 
-            if self._http_client is not None and not self._http_client.is_closed:
-                try:
-                    await self._http_client.aclose()
-                except Exception:
-                    logger.warning("HTTP 客户端关闭异常", exc_info=True)
-        finally:
-            if self.plugin:
-                plugin = cast(QQBotAdapterPlugin, self.plugin)
-                plugin.unbind_adapter(self)
-            self._gateway = None
-            self._gateway_task = None
-            self._token_mgr = None
+        token_mgr = self._token_mgr
+        if token_mgr is not None:
+            try:
+                await token_mgr.stop()
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                if self._token_mgr is token_mgr:
+                    self._token_mgr = None
+
+        client = self._http_client
+        if client is not None and not client.is_closed:
+            try:
+                await client.aclose()
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                if self._http_client is client:
+                    self._http_client = None
+        if self._http_client is None:
             self._message_handler = None
             self._send_handler = None
-            self._http_client = None
+        if errors:
+            raise RuntimeError("QQ Bot 适配器资源关闭失败") from errors[0]
 
+    async def _drain_resources(self) -> None:
+        """资源屏障后等待旧代任务自然退栈并观察异常。"""
+        errors: list[BaseException] = []
+        info = self._gateway_task
+        task = info.task if info is not None else None
+        if task is not None and task is not asyncio.current_task():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except BaseException:
+                logger.warning("网关任务退出时抛出异常", exc_info=True)
+        health_info = self._stopped_health_task
+        health_task = health_info.task if health_info is not None else None
+        if health_task is not None and health_task is not asyncio.current_task():
+            try:
+                await health_task
+            except asyncio.CancelledError:
+                pass
+            except BaseException:
+                logger.warning("健康监控任务退出时抛出异常", exc_info=True)
+        if self._gateway is not None:
+            try:
+                await self._gateway._discard_ws()
+            except BaseException as exc:
+                errors.append(exc)
+        if info is None or info.task is None or info.task.done():
+            if not errors:
+                self._gateway = None
+                self._gateway_task = None
+        if self._http_client is None:
+            self._message_handler = None
+            self._send_handler = None
+        if self._gateway is None and self._http_client is None and self._token_mgr is None:
+            if self.plugin:
+                cast(QQBotAdapterPlugin, self.plugin).unbind_adapter(self)
+        if errors:
+            raise RuntimeError("QQ Bot 适配器任务退栈失败") from errors[0]
         logger.info("QQ Bot 适配器已关闭")
 
     async def from_platform_message(self, raw: dict[str, Any]) -> MessageEnvelope | None:  # type: ignore[override]
@@ -298,6 +439,21 @@ class QQBotAdapter(BaseAdapter):
             return PlatformSendResult(success=False, error="QQ 消息发送失败")
         return PlatformSendResult(success=True)
 
+    async def _health_check_loop(self) -> None:
+        """QQ 自定义重连只替换网关，复用同一健康任务继续下一轮监控。
+
+        基类在重连后退出循环，假定 reconnect 会重新 start；QQ 的实现
+        不重启整个 Adapter，因此需要在非停止、非取消时继续基类监控。
+        """
+        plugin = cast(QQBotAdapterPlugin, self.plugin)
+        while self._running and plugin.reconnect_allowed(self):
+            await super()._health_check_loop()
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                return
+            if not plugin.reconnect_allowed(self):
+                return
+
     async def health_check(self) -> bool:
         """自定义健康检查：检查网关连接状态。
 
@@ -310,8 +466,15 @@ class QQBotAdapter(BaseAdapter):
         return self._gateway.is_connected
 
     async def reconnect(self) -> None:
-        """串行执行自定义重连逻辑。"""
+        """串行执行尊重本代终态闩锁的自定义重连逻辑。"""
         async with self._reconnect_lock:
+            if not self.plugin or not self.plugin.config:
+                await self._reconnect()
+                return
+            plugin = cast(QQBotAdapterPlugin, self.plugin)
+            if not plugin.reconnect_allowed(self):
+                logger.warning("当前 Adapter 运行代次禁止自动重连")
+                return
             await self._reconnect()
 
     async def _reconnect(self) -> None:
@@ -333,8 +496,14 @@ class QQBotAdapter(BaseAdapter):
             logger.error("HTTP 客户端未初始化或已关闭，无法重连")
             return
 
+        plugin = cast(QQBotAdapterPlugin, self.plugin)
+        if not plugin.reconnect_allowed(self):
+            logger.warning("当前 Adapter 运行代次禁止创建新 Gateway")
+            return
         config = cast(QQBotAdapterConfig, self.plugin.config)
         await self._token_mgr.ensure_token()
+        if not plugin.reconnect_allowed(self):
+            return
 
         if self._gateway:
             await self._gateway.stop()
@@ -350,23 +519,41 @@ class QQBotAdapter(BaseAdapter):
                 except Exception:
                     logger.warning("旧网关任务退出时抛出异常", exc_info=True)
         self._gateway_task = None
+        if not plugin.reconnect_allowed(self):
+            return
+        token_mgr = self._token_mgr
+        http_client = self._http_client
+        if token_mgr is None or http_client is None or http_client.is_closed:
+            return
 
-        # 重新创建网关连接
+        # 重新创建网关连接；旧代的终态回调不能覆盖新 generation。
+        generation = plugin.next_gateway_generation()
+        epoch = self._load_epoch
         gateway = GatewayConnection(
             app_id=config.bot.app_id,
-            token_provider=self._token_mgr.ensure_token,
+            token_provider=token_mgr.ensure_token,
             intents=config.connection.intents,
-            http_client=self._http_client,
+            http_client=http_client,
             shard=(0, config.connection.shard_count),
             env=config.connection.env,
             reconnect_interval=config.connection.reconnect_interval,
             max_reconnect_attempts=config.connection.max_reconnect_attempts,
+            generation=generation,
+            on_termination=lambda termination: plugin.on_gateway_termination(
+                epoch, termination
+            ),
         )
         self._gateway = gateway
 
         async def on_dispatch(t: str, d: dict[str, Any], s: int, event_id: str) -> None:
-            raw = {"t": t, "d": d, "s": s, "id": event_id}
-            await self.on_platform_message(raw)
+            """Mark reconnect dispatches with the current temporary scope."""
+            scope, token = enter_dispatch_scope(
+                plugin, epoch, generation, asyncio.current_task()
+            )
+            try:
+                await self.on_platform_message({"t": t, "d": d, "s": s, "id": event_id})
+            finally:
+                leave_dispatch_scope(scope, token)
 
         gateway.set_event_dispatch_callback(on_dispatch)
 
@@ -430,6 +617,7 @@ class QQBotAdapterPlugin(BasePlugin):
     plugin_name = "qqbot_adapter"
     plugin_version = "1.7.0"
     plugin_description = "对接腾讯 QQ 官方机器人（小龙虾 Bot），支持 AppID + AppSecret 认证"
+    # 版本和描述以 manifest 为唯一来源，由 PluginManager 注入实例。
     configs = [QQBotAdapterConfig]
 
     def __init__(self, config: QQBotAdapterConfig | None = None) -> None:
@@ -437,6 +625,220 @@ class QQBotAdapterPlugin(BasePlugin):
         super().__init__(config)
         # _adapter 由 loader 在实例化 QQBotAdapter 后注入
         self._adapter: QQBotAdapter | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._phase = LifecyclePhase.NEW
+        self._load_epoch = 0
+        self._gateway_generation = 0
+        self._allocation: AllocationLease | None = None
+        self._shutdown: ShutdownOperation | None = None
+        self._termination: GatewayTermination | None = None
+
+    @property
+    def lifecycle_phase(self) -> LifecyclePhase:
+        """返回插件内部生命周期阶段。"""
+        return self._phase
+
+    @property
+    def load_epoch(self) -> int:
+        """返回当前插件运行代次。"""
+        return self._load_epoch
+
+    async def begin_allocation(self, adapter: QQBotAdapter) -> AllocationLease:
+        """登记完整启动租约；外部 start 等旧代 quiescent 后再分配。"""
+        while True:
+            async with self._lifecycle_lock:
+                if self._phase == LifecyclePhase.RUNNING:
+                    raise RuntimeError("QQ Bot 适配器已启动，不能重复加载")
+                if self._phase == LifecyclePhase.CLOSE_FAILED:
+                    raise RuntimeError("QQ Bot 适配器上一次关闭失败，不能自动复活")
+                if self._phase in {
+                    LifecyclePhase.STOPPING, LifecyclePhase.DRAINING,
+                }:
+                    scope = current_dispatch_scope()
+                    if scope is not None and scope.active and scope.owner is self:
+                        raise RuntimeError("QQ Bot 适配器生命周期正忙，不能在派发链内重启")
+                    operation = self._shutdown
+                    if operation is None:
+                        raise RuntimeError("停止阶段缺少共享生命周期操作")
+                    barrier = operation.quiescent_result
+                elif self._phase == LifecyclePhase.STARTING:
+                    raise RuntimeError("QQ Bot 适配器生命周期正忙，不能重复启动")
+                else:
+                    self._load_epoch += 1
+                    self._gateway_generation = 0
+                    self._termination = None
+                    self._shutdown = None
+                    self._phase = LifecyclePhase.STARTING
+                    lease = AllocationLease(
+                        owner=adapter,
+                        load_epoch=self._load_epoch,
+                        done=asyncio.get_running_loop().create_future(),
+                    )
+                    self._allocation = lease
+                    adapter._load_epoch = self._load_epoch
+                    return lease
+            await self._await_barrier(barrier)
+
+    def allocation_active(self, adapter: QQBotAdapter) -> bool:
+        """检查启动阶段是否仍拥有可发布资源的租约。"""
+        lease = adapter._startup_lease
+        return (
+            lease is not None
+            and self._allocation is lease
+            and lease.owner is adapter
+            and not lease.revoked
+            and lease.load_epoch == self._load_epoch
+            and self._phase == LifecyclePhase.STARTING
+        )
+
+    async def finish_allocation(
+        self, lease: AllocationLease, *, success: bool
+    ) -> None:
+        """结算启动租约并唤醒停止屏障。"""
+        async with self._lifecycle_lock:
+            if self._allocation is lease:
+                self._allocation = None
+                if success and self._phase == LifecyclePhase.STARTING:
+                    self._phase = LifecyclePhase.RUNNING
+            if not lease.done.done():
+                lease.done.set_result(None)
+
+    def next_gateway_generation(self) -> int:
+        """为当前运行代次分配单调 Gateway generation。"""
+        self._gateway_generation += 1
+        return self._gateway_generation
+
+    def on_gateway_termination(
+        self, load_epoch: int, termination: GatewayTermination
+    ) -> None:
+        """同步锁存匹配代次的阻断终态；旧 Gateway 不得污染新代。"""
+        if load_epoch != self._load_epoch:
+            return
+        if termination.generation != self._gateway_generation:
+            return
+        if termination.reason in BLOCKING_TERMINATIONS and self._termination is None:
+            self._termination = termination
+
+    def reconnect_allowed(self, adapter: QQBotAdapter) -> bool:
+        """检查健康循环是否仍可为本代创建新 Gateway。"""
+        return (
+            self._adapter is adapter
+            and self._phase == LifecyclePhase.RUNNING
+            and self._shutdown is None
+            and self._allocation is None
+            and (
+                self._termination is None
+                or self._termination.reason not in BLOCKING_TERMINATIONS
+            )
+        )
+
+    async def request_stop(self, adapter: QQBotAdapter) -> None:
+        """加入同代共享停止操作，按调用来源选择资源或 quiescent 屏障。"""
+        scope = current_dispatch_scope()
+        async with self._lifecycle_lock:
+            operation = self._shutdown
+            if operation is not None and (
+                operation.owner is not adapter
+                or operation.load_epoch != adapter._load_epoch
+            ):
+                return
+            if operation is None:
+                if (
+                    adapter._load_epoch != self._load_epoch
+                    or (self._adapter is not None and self._adapter is not adapter)
+                    or (
+                        self._allocation is not None
+                        and (
+                            self._allocation.owner is not adapter
+                            or self._allocation.load_epoch != self._load_epoch
+                        )
+                    )
+                ):
+                    return
+                if self._phase == LifecyclePhase.CLOSED:
+                    return
+                if self._allocation is not None:
+                    self._allocation.revoked = True
+                self._phase = LifecyclePhase.STOPPING
+                operation = new_shutdown_operation(
+                    adapter, self._load_epoch, self._gateway_generation
+                )
+                self._shutdown = operation
+                operation.cleanup_task = get_task_manager().create_task(
+                    self._run_shutdown(operation, adapter),
+                    name="qqbot_adapter_cleanup",
+                )
+            participates = bool(
+                scope is not None
+                and scope.active
+                and scope.owner is self
+                and scope.load_epoch == operation.load_epoch
+                and scope.gateway_generation == operation.gateway_generation
+            )
+            barrier = (
+                operation.resources_result
+                if participates
+                else operation.quiescent_result
+            )
+        await self._await_barrier(barrier)
+
+    async def _await_barrier(self, barrier: asyncio.Future[None]) -> None:
+        """屏蔽调用方取消直到共享屏障结算，再传播本次取消。"""
+        cancelled = False
+        while not barrier.done():
+            try:
+                await asyncio.shield(barrier)
+            except asyncio.CancelledError:
+                cancelled = True
+        barrier.result()
+        if cancelled:
+            raise asyncio.CancelledError()
+
+    async def _run_shutdown(
+        self, operation: ShutdownOperation, adapter: QQBotAdapter
+    ) -> None:
+        """执行资源屏障和最终退栈，并观察所有阶段异常。"""
+        scope_token = detach_dispatch_scope()
+        resource_error: BaseException | None = None
+        drain_error: BaseException | None = None
+        lease = self._allocation
+        try:
+            await adapter._close_resources()
+        except BaseException as exc:
+            resource_error = exc
+            operation.resources_error = exc
+            if not operation.resources_result.done():
+                operation.resources_result.set_exception(exc)
+                operation.resources_result.exception()
+        else:
+            if lease is not None and lease.owner is adapter:
+                await asyncio.shield(lease.done)
+            if not operation.resources_result.done():
+                operation.resources_result.set_result(None)
+        async with self._lifecycle_lock:
+            self._phase = LifecyclePhase.DRAINING
+        try:
+            await adapter._drain_resources()
+        except BaseException as exc:
+            drain_error = exc
+            operation.quiescent_error = exc
+        final_error = resource_error or drain_error
+        async with self._lifecycle_lock:
+            self._phase = (
+                LifecyclePhase.CLOSE_FAILED
+                if final_error is not None
+                else LifecyclePhase.CLOSED
+            )
+        if not operation.resources_result.done():
+            operation.resources_result.set_result(None)
+        if final_error is not None:
+            operation.quiescent_error = final_error
+            if not operation.quiescent_result.done():
+                operation.quiescent_result.set_exception(final_error)
+                operation.quiescent_result.exception()
+        elif not operation.quiescent_result.done():
+            operation.quiescent_result.set_result(None)
+        restore_dispatch_scope(scope_token)
 
     @property
     def adapter(self) -> QQBotAdapter | None:

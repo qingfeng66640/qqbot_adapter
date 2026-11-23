@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from src.kernel.concurrency import TaskManager
+
 from ..src import token_manager as token_module
 from ..src.token_manager import TokenManager
 
@@ -46,14 +48,17 @@ async def test_fetch_token_posts_credentials_and_sets_expiry(monkeypatch: pytest
 
 
 @pytest.mark.parametrize("expires_in", [None, "bad"])
-async def test_fetch_token_uses_default_expiry(expires_in: object, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_fetch_token_rejects_invalid_expiry(expires_in: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An invalid expiry must not manufacture a two-hour token lifetime."""
     client = MagicMock()
     client.post = AsyncMock(return_value=ResponseStub({"access_token": "new", "expires_in": expires_in}))
     manager = TokenManager("app", "secret", client)
     monkeypatch.setattr(token_module.time, "time", lambda: 1000.0)
 
-    await manager.fetch_token()
-    assert manager._expires_at == 8200.0
+    with pytest.raises(RuntimeError):
+        await manager.fetch_token()
+    assert manager.access_token == ""
+    assert manager._expires_at == 0
 
 
 async def test_fetch_token_missing_token_raises_without_secret() -> None:
@@ -115,20 +120,28 @@ async def test_start_creates_refresh_task(monkeypatch: pytest.MonkeyPatch, fake_
 
 
 async def test_stop_cancels_and_waits_refresh_task() -> None:
+    """Stop owns task cancellation, not the shared TaskManager or HTTP client."""
     manager = TokenManager("app", "secret", MagicMock())
+    tasks = TaskManager(process_workers=1)
 
     async def forever() -> None:
+        """Keep a real managed task pending until stop cancels it."""
         await asyncio.Event().wait()
 
-    task = asyncio.create_task(forever())
-    from .conftest import FakeTaskInfo
-
-    info = FakeTaskInfo(task)
+    info = tasks.create_task(forever(), name="token-stop-test")
+    task = info.task
+    assert task is not None
     manager._refresh_task = info
     manager._running = True
 
-    await manager.stop()
-    assert info.cancelled is True
-    assert task.cancelled()
-    assert manager._refresh_task is None
-    assert manager._running is False
+    try:
+        await manager.stop()
+        assert info.is_cancelled()
+        assert task.cancelled()
+        assert manager._refresh_task is None
+        assert manager._running is False
+    finally:
+        if not task.done():
+            info.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        tasks.shutdown_process_pool(wait=True, cancel_futures=True)

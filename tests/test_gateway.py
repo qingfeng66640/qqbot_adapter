@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from src.kernel.concurrency import TaskManager
+
 from .conftest import FakeTaskInfo
 from ..src import gateway as gateway_module
 from ..src.gateway import GatewayConnection
@@ -156,23 +158,25 @@ async def test_invalid_session_paths(fake_ws) -> None:
     await gateway._handle_invalid_session()
     assert gateway.session_id is None
     assert gateway.last_seq is None
-    gateway._send_identify.assert_awaited_once()
+    gateway._send_identify.assert_not_awaited()
+    assert fake_ws.closed
+    assert not gateway._ready_event.is_set()
 
     gateway._session_id = None
     gateway._intents = (1 << 1) | (1 << 25)
     gateway._listen_task = FakeTaskInfo(done=False)
     gateway._ws = fake_ws
     await gateway._handle_invalid_session()
-    assert gateway._intents == 1 << 25
+    assert gateway._intents == (1 << 1) | (1 << 25)
     assert fake_ws.closed is True
 
     gateway._intents = 1 << 26
     gateway._running = True
     await gateway._handle_invalid_session()
-    assert gateway._running is False
+    assert gateway._running is True
 
 
-async def test_invalid_session_without_fallback_closes_and_discards_ws() -> None:
+async def test_invalid_session_without_intent_error_retains_ws_for_cleanup() -> None:
     gateway = make_gateway(intents=1 << 26)
     websocket = MagicMock()
     websocket.close = AsyncMock()
@@ -182,8 +186,8 @@ async def test_invalid_session_without_fallback_closes_and_discards_ws() -> None
     await gateway._handle_invalid_session()
 
     websocket.close.assert_awaited_once_with()
-    assert gateway._running is False
-    assert gateway._ws is None
+    assert gateway._running is True
+    assert gateway._ws is websocket
 
 
 async def test_discard_ws_is_idempotent_and_clears_reference_after_close() -> None:
@@ -203,7 +207,9 @@ async def test_discard_ws_is_idempotent_and_clears_reference_after_close() -> No
     assert gateway._ws is None
 
 
-async def test_stop_retries_ws_close_cancelled_with_listener() -> None:
+async def test_stop_retries_ws_close_cancelled_with_listener(
+    local_task_manager: TaskManager,
+) -> None:
     gateway = make_gateway(intents=1 << 26)
     websocket = MagicMock()
     close_started = asyncio.Event()
@@ -224,7 +230,10 @@ async def test_stop_retries_ws_close_cancelled_with_listener() -> None:
     websocket.close = AsyncMock(side_effect=close)
     gateway._ws = websocket
     gateway._running = True
-    listener = asyncio.create_task(gateway._handle_invalid_session())
+    listener = local_task_manager.create_task(
+        gateway._handle_invalid_session(), name="test_invalid_session_listener"
+    ).task
+    assert listener is not None
     gateway._listen_task = FakeTaskInfo(listener)
 
     await close_started.wait()
@@ -283,7 +292,9 @@ async def test_send_identify_and_resume(fake_ws) -> None:
     assert resume == {"op": 6, "d": {"token": "QQBot token", "session_id": "session", "seq": 8}}
 
 
-async def test_server_reconnect_restarts_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_server_reconnect_restarts_gateway(
+    monkeypatch: pytest.MonkeyPatch, local_task_manager: TaskManager,
+) -> None:
     """服务端 op=7 关闭旧连接后，网关循环应建立第二条连接。"""
     gateway = make_gateway()
     gateway._reconnect_interval = 0.01
@@ -311,13 +322,18 @@ async def test_server_reconnect_restarts_gateway(monkeypatch: pytest.MonkeyPatch
         nonlocal attempts
         attempts += 1
         gateway._ws = first if attempts == 1 else second
-        gateway._listen_task = FakeTaskInfo(asyncio.create_task(gateway._listen_loop()))
+        listener = local_task_manager.create_task(
+            gateway._listen_loop(), name="test_gateway_listen"
+        ).task
+        assert listener is not None
+        gateway._listen_task = FakeTaskInfo(listener)
         if attempts == 2:
             connected_again.set()
 
     monkeypatch.setattr(gateway, "connect", connect)
     monkeypatch.setattr(gateway_module.random, "uniform", lambda *_: 0)
-    runner = asyncio.create_task(gateway.start())
+    runner = local_task_manager.create_task(gateway.start(), name="test_gateway_start").task
+    assert runner is not None
     try:
         await asyncio.wait_for(connected_again.wait(), timeout=0.3)
         assert attempts == 2
@@ -327,14 +343,18 @@ async def test_server_reconnect_restarts_gateway(monkeypatch: pytest.MonkeyPatch
         await asyncio.wait_for(runner, timeout=1)
 
 
-async def test_stop_cancels_tasks_and_closes_ws(fake_ws) -> None:
+async def test_stop_cancels_tasks_and_closes_ws(
+    fake_ws, local_task_manager: TaskManager,
+) -> None:
     gateway = make_gateway()
 
     async def forever() -> None:
         await asyncio.Event().wait()
 
-    heartbeat = asyncio.create_task(forever())
-    listener = asyncio.create_task(forever())
+    heartbeat = local_task_manager.create_task(forever(), name="test_gateway_heartbeat").task
+    assert heartbeat is not None
+    listener = local_task_manager.create_task(forever(), name="test_gateway_listener").task
+    assert listener is not None
     gateway._heartbeat_task = FakeTaskInfo(heartbeat)
     gateway._listen_task = FakeTaskInfo(listener)
     gateway._ws = fake_ws

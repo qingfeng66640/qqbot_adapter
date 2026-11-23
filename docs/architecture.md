@@ -100,6 +100,14 @@ src/handlers/
 9. 最多等待 30 秒接收 READY；
 10. READY 成功后调用 `plugin.bind_adapter(self)`，Service 才能取得该 Adapter。
 
+Plugin 根实例维护运行代次、启动租约与共享停止操作；启动租约覆盖 `BaseAdapter.start()` 的路由注册和健康任务创建。Token 获取、组件构造或等待 READY 期间发生失败或取消时，加载操作先归还租约，再等待共享停止结果；READY 等待会被停止请求唤醒。重复加载同一运行实例会明确报错，关闭失败则保留失败结果和残留资源句柄，不能自动复活。
+
+停止分为资源关闭与任务退栈两阶段。活跃 Dispatch 链内的停止调用只等待资源屏障，以解除 listener 自等待；外部停止调用等待 Gateway、listener 和健康任务退出后才返回。调用方取消不打断共享清理，完成后再传播取消。旧 Adapter 的迟到卸载及旧 Gateway 的终态回调按 owner、epoch 和 generation 隔离。生命周期锁不跨 READY、事件派发或异步 finalizer 等待。
+
+Gateway 每轮重连前收束上一轮连接资源，正常瞬断保留 Resume/Identify、退避及重试边界。致命关闭、权限降级耗尽、重试耗尽和显式停止会锁存本代终态；健康检查和公开重连入口均尊重闩锁，完整停止再启动才开启新运行代次。框架 AdapterManager 的并发实例映射及状态写回竞态仍需框架层处理，不能据此宣称并发 Manager stop/start 安全。
+
+Token 响应必须包含非空字符串 `access_token` 和正整数秒数 `expires_in`（兼容十进制字符串）；畸形响应不会覆盖旧缓存。短有效期响应使用有界等待，避免连续刷新热循环；停止会回收已结束的刷新任务句柄，且不关闭由 Adapter 管理的共享客户端。
+
 共享 HTTP client 被 TokenManager、Gateway、入站附件、出站消息、流式控制器和分片上传复用，避免每个组件重复创建连接池。每个 `SendHandler` 还持有一个共享 `StreamMessagesRateLimiter`，其创建的所有 Controller 共用该实例，对 `/stream_messages` 实施 50 QPS 保护；普通消息和 `input_notify` 不经过该限流器。
 
 ## 入站数据流

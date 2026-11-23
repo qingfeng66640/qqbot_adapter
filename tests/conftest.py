@@ -1,19 +1,30 @@
+"""Isolated task, token and socket fixtures for QQBot Adapter tests."""
 from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
+
+if TYPE_CHECKING:
+    from src.kernel.concurrency import TaskManager
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PLUGIN_ROOT.parents[1]
 for path in (REPO_ROOT, PLUGIN_ROOT.parent):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
+
+# Load the framework namespace before appending the plugin's own src tree.
+import src as _framework_src  # noqa: E402,F401
+
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.append(str(PLUGIN_ROOT))
 
 
 class FakeTaskInfo:
@@ -31,16 +42,43 @@ class FakeTaskInfo:
             self.task.cancel()
 
 
+async def close_task_manager(manager: TaskManager) -> None:
+    """Drain only this manager, including tasks scheduled during cancellation."""
+    drained: set[asyncio.Task[Any]] = set()
+    try:
+        while tasks := [
+            info.task for info in manager.get_all_tasks()
+            if info.task is not None and info.task not in drained
+        ]:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            drained.update(tasks)
+    finally:
+        manager.shutdown_process_pool(wait=True, cancel_futures=True)
+
+
 class FakeTaskManager:
+    """Record inert tasks by default; optionally run them in an isolated manager."""
+
     def __init__(self, *, run_tasks: bool = False) -> None:
+        """Avoid creating a task manager or process pool for inert fake tasks."""
         self.run_tasks = run_tasks
         self.created: list[tuple[Any, str]] = []
         self.task_infos: list[FakeTaskInfo] = []
+        self._manager: TaskManager | None = None
 
     def create_task(self, coro: Any, name: str = "") -> FakeTaskInfo:
+        """Record the coroutine without starting it unless explicitly requested."""
         self.created.append((coro, name))
         if self.run_tasks:
-            task = asyncio.create_task(coro, name=name or None)
+            if self._manager is None:
+                from src.kernel.concurrency import TaskManager
+
+                self._manager = TaskManager(process_workers=1)
+            task = self._manager.create_task(coro, name=name or None).task
+            assert task is not None
             info = FakeTaskInfo(task)
         else:
             coro.close()
@@ -49,12 +87,9 @@ class FakeTaskManager:
         return info
 
     async def close(self) -> None:
-        tasks = [info.task for info in self.task_infos if info.task is not None]
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        """Cancel owned running tasks and always shut down their process pool."""
+        if self._manager is not None:
+            await close_task_manager(self._manager)
 
 
 class FakeWebSocket:
@@ -101,8 +136,25 @@ def token_provider() -> FakeTokenProvider:
 
 
 @pytest.fixture
-def fake_task_manager() -> FakeTaskManager:
-    return FakeTaskManager()
+async def fake_task_manager() -> AsyncIterator[FakeTaskManager]:
+    """Keep fake tasks inert and clean up any explicitly enabled running tasks."""
+    manager = FakeTaskManager()
+    try:
+        yield manager
+    finally:
+        await manager.close()
+
+
+@pytest.fixture
+async def local_task_manager() -> AsyncIterator[TaskManager]:
+    """Provide a per-test real manager without accessing the global singleton."""
+    from src.kernel.concurrency import TaskManager
+
+    manager = TaskManager(process_workers=1)
+    try:
+        yield manager
+    finally:
+        await close_task_manager(manager)
 
 
 @pytest.fixture
