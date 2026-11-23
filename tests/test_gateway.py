@@ -127,7 +127,10 @@ async def test_ready_resumed_and_dispatch_callback() -> None:
     assert gateway._ready_event.is_set()
 
     interaction = {"id": "i1", "type": 11, "data": {}}
-    await gateway._handle_dispatch(interaction, 7, "INTERACTION_CREATE")
+    await gateway._handle_payload({
+        "op": 0, "t": "INTERACTION_CREATE", "s": 7,
+        "id": "INTERACTION_CREATE:wire-id", "d": interaction,
+    })
     callback.assert_awaited_once_with("INTERACTION_CREATE", interaction, 7)
 
     callback.reset_mock()

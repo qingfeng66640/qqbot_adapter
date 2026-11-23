@@ -111,6 +111,7 @@ def _compute_fallback_intents(current: int) -> int:
 
 
 DispatchCallback = Callable[[str, dict[str, Any], int], Awaitable[None]]
+EventDispatchCallback = Callable[[str, dict[str, Any], int, str], Awaitable[None]]
 
 
 class GatewayConnection:
@@ -163,7 +164,7 @@ class GatewayConnection:
         self._bot_user: dict[str, Any] = {}
 
         # dispatch 回调
-        self._on_dispatch: DispatchCallback | None = None
+        self._on_dispatch: EventDispatchCallback | None = None
 
         # intents 探测历史
         self._intent_history: list[int] = [intents]
@@ -192,7 +193,20 @@ class GatewayConnection:
         return self._bot_user
 
     def set_dispatch_callback(self, callback: DispatchCallback | None) -> None:
-        """设置 Dispatch 事件回调。"""
+        """设置只接收事件类型、数据、序号的兼容回调。"""
+        if callback is None:
+            self.set_event_dispatch_callback(None)
+            return
+
+        async def without_event_id(t: str, d: dict[str, Any], s: int, _event_id: str) -> None:
+            """向旧回调保留原有三参数契约。"""
+            await callback(t, d, s)
+
+        self.set_event_dispatch_callback(without_event_id)
+
+
+    def set_event_dispatch_callback(self, callback: EventDispatchCallback | None) -> None:
+        """设置额外接收 Dispatch 外层事件 ID 的回调，替换旧回调。"""
         self._on_dispatch = callback
 
     async def _get_gateway_url(self) -> str:
@@ -393,7 +407,13 @@ class GatewayConnection:
                 return
             await self._handle_hello(d)
         elif op == OP_DISPATCH:
-            await self._handle_dispatch(d, s if isinstance(s, int) and not isinstance(s, bool) else None, t)
+            dispatch_id = payload.get("id")
+            await self._handle_dispatch(
+                d,
+                s if isinstance(s, int) and not isinstance(s, bool) else None,
+                t,
+                dispatch_id if isinstance(dispatch_id, str) else "",
+            )
         elif op == OP_HEARTBEAT_ACK:
             logger.debug("收到心跳 ACK")
         elif op == OP_RECONNECT:
@@ -435,7 +455,9 @@ class GatewayConnection:
             name="qqbot_gateway_heartbeat",
         )
 
-    async def _handle_dispatch(self, d: Any, s: int | None, t: Any) -> None:
+    async def _handle_dispatch(
+        self, d: Any, s: int | None, t: Any, event_id: str = ""
+    ) -> None:
         """处理 OpCode 0 Dispatch 事件。"""
         if not isinstance(t, str) or not t:
             logger.warning(f"收到 Dispatch 但事件类型无效: type={type(t).__name__} value={t!r}")
@@ -498,7 +520,7 @@ class GatewayConnection:
         # 调用业务回调
         if self._on_dispatch:
             try:
-                await self._on_dispatch(t, d, s or 0)
+                await self._on_dispatch(t, d, s or 0, event_id)
             except Exception:
                 logger.error(f"Dispatch 回调处理异常 (t={t})", exc_info=True)
 

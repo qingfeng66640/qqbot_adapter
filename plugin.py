@@ -177,11 +177,11 @@ class QQBotAdapter(BaseAdapter):
         # 父类的 async on_platform_message 流程：
         #   from_platform_message(raw) → core_sink.send(envelope)
         # 不需要重写 on_platform_message，父类已正确实现。
-        async def on_dispatch(t: str, d: dict[str, Any], s: int) -> None:
-            raw = {"t": t, "d": d, "s": s}
+        async def on_dispatch(t: str, d: dict[str, Any], s: int, event_id: str) -> None:
+            raw = {"t": t, "d": d, "s": s, "id": event_id}
             await self.on_platform_message(raw)
 
-        gateway.set_dispatch_callback(on_dispatch)
+        gateway.set_event_dispatch_callback(on_dispatch)
 
         # 启动网关连接（在后台异步运行，使用 task_manager 管理）
         tm = get_task_manager()
@@ -248,7 +248,7 @@ class QQBotAdapter(BaseAdapter):
         由父类 AdapterBase.on_platform_message 调用。
 
         Args:
-            raw: 包含 t (事件类型), d (事件数据), s (序列号) 的字典
+            raw: 含 t（类型）、d（事件数据）、s（序列号）及可选外层 id。
 
         Returns:
             MessageEnvelope | None: 转换后的消息信封，不需要处理时返回 None
@@ -269,6 +269,7 @@ class QQBotAdapter(BaseAdapter):
             platform=self.platform,
             features_config=config.features,
             account_id="default",
+            event_id=raw.get("id"),
         )
 
     async def _send_platform_message(self, envelope: MessageEnvelope) -> PlatformSendResult:  # type: ignore[override]
@@ -363,11 +364,11 @@ class QQBotAdapter(BaseAdapter):
         )
         self._gateway = gateway
 
-        async def on_dispatch(t: str, d: dict[str, Any], s: int) -> None:
-            raw = {"t": t, "d": d, "s": s}
+        async def on_dispatch(t: str, d: dict[str, Any], s: int, event_id: str) -> None:
+            raw = {"t": t, "d": d, "s": s, "id": event_id}
             await self.on_platform_message(raw)
 
-        gateway.set_dispatch_callback(on_dispatch)
+        gateway.set_event_dispatch_callback(on_dispatch)
 
         tm = get_task_manager()
         self._gateway_task = tm.create_task(gateway.start(), name="qqbot_gateway_reconnect")

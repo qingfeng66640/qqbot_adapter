@@ -86,7 +86,7 @@ qqbot_adapter.interaction_create
 }
 ```
 
-`event_id` 与 `interaction_id` 都来自 QQ 事件顶层 `id`：前者用于事件被动回复，后者用于 `/interactions/{id}` ACK。`raw_event` 是原始事件数据的深拷贝，用于保留不同 Interaction 类型下异构的 `data.resolved` 字段。EventBus 订阅者返回参数时必须保持顶层 key 集合不变。
+`event_id` 来自 Gateway Dispatch 最外层的 `id`，只用于事件被动回复；`interaction_id` 来自 `INTERACTION_CREATE.d.id`，用于 `/interactions/{id}` ACK。外层 ID 缺失、空白或类型错误时，Adapter 仍发布合法的内层 ID，但 `event_id` 为空，订阅者不得改用 ACK ID 或改发主动消息。内层 ID 无效时不发布事件。`raw_event` 是 `d` 的深拷贝，保留各类型的 `data.resolved` 字段；EventBus 订阅者返回参数时必须保持顶层 key 集合不变。
 
 Adapter 不负责 ACK、callback 路由或业务幂等。订阅者应仅对官方要求的 Interaction 类型执行 ACK，并在回复消息或启动流式回复时传 `event_id`，不能把该 ID 作为 `msg_id`。没有订阅者时事件不会进入普通聊天链，也不会得到自动 ACK。
 

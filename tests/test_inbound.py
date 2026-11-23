@@ -258,7 +258,10 @@ async def test_interaction_publishes_standard_event(
     handler = MessageHandler(http_client=MagicMock())
 
     original_nested = payload["data"]["resolved"].copy()
-    assert await handler.convert("INTERACTION_CREATE", payload, "qq", features) is None
+    assert await handler.convert(
+        "INTERACTION_CREATE", payload, "qq", features,
+        event_id="INTERACTION_CREATE:offline-event",
+    ) is None
 
     bus.publish.assert_awaited_once()
     event_name, params = bus.publish.await_args.args
@@ -276,7 +279,7 @@ async def test_interaction_publishes_standard_event(
         "button_data",
         "raw_event",
     }
-    assert params["event_id"] == payload["id"]
+    assert params["event_id"] == "INTERACTION_CREATE:offline-event"
     assert params["interaction_id"] == payload["id"]
     assert params["interaction_type"] == payload["type"]
     assert {key: params[key] for key in expected} == expected
@@ -626,3 +629,13 @@ async def test_disabled_and_unknown_events_return_none(features) -> None:
     features.enable_c2c_message = False
     assert await handler.convert("C2C_MESSAGE_CREATE", {"author": {}}, "qq", features) is None
     assert await handler.convert("UNKNOWN", {}, "qq", features) is None
+
+
+@pytest.mark.parametrize("event_id", [None, "", " \t", 42, {"id": "spoofed"}])
+def test_interaction_ack_id_is_not_a_reply_fallback(event_id: object) -> None:
+    """Absent or malformed outer IDs must not fall back to the inner ACK ID."""
+    payload = {"id": "inner-ack", "event_id": "body-is-not-the-envelope"}
+    params = MessageHandler._normalize_interaction_create(payload, event_id)
+    assert params is not None
+    assert params["event_id"] == ""
+    assert params["interaction_id"] == "inner-ack"

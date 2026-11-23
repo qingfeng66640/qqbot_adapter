@@ -116,6 +116,8 @@ class MessageHandler:
         features_config: Any,
         account_id: str = "default",
         _full_config: Any = None,
+        *,
+        event_id: Any = None,
     ) -> MessageEnvelope | None:
         """将 QQ Bot 事件转换为 MessageEnvelope。
 
@@ -126,6 +128,7 @@ class MessageHandler:
             features_config: 功能特性配置
             account_id: 账号 ID
             _full_config: 完整插件配置（私有保留参数，当前未使用）
+            event_id: Gateway 外层 id，仅用于互动回调的被动回复。
 
         Returns:
             MessageEnvelope | None: 转换后的消息信封，不需要处理时返回 None
@@ -152,7 +155,7 @@ class MessageHandler:
                 )
             return await self._handle_group_at_message(d, t, platform, features_config)
         elif t == EVENT_INTERACTION_CREATE:
-            await self._handle_interaction_create(d, features_config)
+            await self._handle_interaction_create(d, features_config, event_id)
             return None
         elif t == EVENT_GROUP_JOIN_REQUEST:
             await self._handle_group_join_request(d, features_config)
@@ -817,10 +820,11 @@ class MessageHandler:
         self,
         d: dict[str, Any],
         features_config: Any,
+        event_id: Any,
     ) -> None:
         """将 INTERACTION_CREATE 标准化后发布给扩展插件。"""
         self._maybe_log_payload(d, EVENT_INTERACTION_CREATE, features_config)
-        params = self._normalize_interaction_create(d)
+        params = self._normalize_interaction_create(d, event_id)
         if params is None:
             return
 
@@ -837,8 +841,10 @@ class MessageHandler:
         )
 
     @staticmethod
-    def _normalize_interaction_create(d: dict[str, Any]) -> dict[str, Any] | None:
-        """校验并标准化 QQ 互动事件。"""
+    def _normalize_interaction_create(
+        d: dict[str, Any], event_id: Any = None
+    ) -> dict[str, Any] | None:
+        """分开验证回复用的外层 ID 和应答用的 d.id。"""
         if not isinstance(d, dict):
             logger.warning("收到非对象 INTERACTION_CREATE，已跳过发布")
             return None
@@ -898,7 +904,7 @@ class MessageHandler:
             target_id = guild_id if isinstance(guild_id, str) else ""
 
         return {
-            "event_id": interaction_id,
+            "event_id": event_id.strip() if isinstance(event_id, str) else "",
             "interaction_id": interaction_id,
             "interaction_type": interaction_type,
             "scene": scene,
