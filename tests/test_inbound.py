@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -639,3 +641,53 @@ def test_interaction_ack_id_is_not_a_reply_fallback(event_id: object) -> None:
     assert params is not None
     assert params["event_id"] == ""
     assert params["interaction_id"] == "inner-ack"
+
+
+@pytest.mark.parametrize("mentions", ["bad", [{"is_you": "false"}], [{"is_you": 1}], [None]])
+async def test_invalid_mention_does_not_confirm_bot_mention(
+    monkeypatch: pytest.MonkeyPatch, features: SimpleNamespace, mentions: Any,
+) -> None:
+    """Only the verified dispatch type or a boolean true may open the mention gate."""
+    monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
+    handler = MessageHandler()
+    payload = {
+        "id": "message", "author": {"member_openid": "member"},
+        "group_openid": "group", "content": "hello", "mentions": mentions,
+    }
+    assert await handler.convert("GROUP_MESSAGE_CREATE", payload, "qq", features) is None
+    for event_type, require_mention, expected_signal in (
+        ("GROUP_MESSAGE_CREATE", False, False),
+        ("GROUP_AT_MESSAGE_CREATE", True, True),
+    ):
+        features.require_mention = require_mention
+        envelope = await handler.convert(event_type, payload, "qq", features)
+        assert envelope is not None
+        assert envelope["message_info"]["extra"]["bot_was_mentioned"] is expected_signal
+        assert envelope["message_segment"]["data"] == "hello"
+
+
+@pytest.mark.parametrize("event_type", ["C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"])
+@pytest.mark.parametrize(
+    ("elements", "expected"),
+    [
+        ("bad", "reply"),
+        ([None, {"author": None, "content": "older"}], "「引用未知用户的消息：older」\nreply"),
+        ([{"author": {"username": "Bob"}, "content": {"not": "text"}}],
+         "「引用Bob的消息：[非文本消息]」\nreply"),
+    ],
+)
+async def test_optional_quote_fields_do_not_drop_reply_or_replace_current_reference(
+    monkeypatch: pytest.MonkeyPatch, features: SimpleNamespace, event_type: str,
+    elements: Any, expected: str,
+) -> None:
+    """Format only valid quote text without losing the current message and reference."""
+    monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
+    envelope = await MessageHandler().convert(event_type, {
+        "id": "message", "author": {"user_openid": "user", "member_openid": "member", "username": "sender"},
+        "group_openid": "group", "content": "reply", "msg_elements": elements,
+        "message_scene": {"ext": ["ref_msg_idx=quoted", "msg_idx=current"]},
+    }, "qq", features)
+    assert envelope is not None
+    assert envelope["message_segment"]["data"] == expected
+    assert envelope["message_info"]["extra"]["qq_ref_idx"] == "current"
+    assert envelope["metadata"]["qq_event_id"] == "message"

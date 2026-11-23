@@ -83,6 +83,17 @@ def _normalize_group_member_event(
     }
 
 
+def _optional_text(payload: dict[str, Any], field: str) -> str:
+    """Accept nonblank platform text without stringifying malformed values."""
+    value = payload.get(field)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _object_list(value: Any) -> list[dict[str, Any]]:
+    """Keep only object entries from a QQ JSON array."""
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+
 class MessageHandler:
     """QQ Bot 入站消息处理器。
 
@@ -245,7 +256,7 @@ class MessageHandler:
         return content
 
     @staticmethod
-    def _prepend_quote_content(content: str, msg_elements: list[dict[str, Any]]) -> str:
+    def _prepend_quote_content(content: str, msg_elements: Any) -> str:
         """将引用消息的原文拼接到 content 前。
 
         QQ Bot 引用消息会在 msg_elements 中包含被引用的消息内容。
@@ -258,13 +269,13 @@ class MessageHandler:
         Returns:
             str: 拼接后的完整内容
         """
-        if not msg_elements:
-            return content
-
-        for elem in msg_elements:
-            author = elem.get("author", {})
-            author_name = author.get("username", "未知用户") or "未知用户"
-            quoted_content = elem.get("content", "") or "[非文本消息]"
+        for elem in _object_list(msg_elements):
+            author = elem.get("author")
+            author_name = _optional_text(author, "username") if isinstance(author, dict) else ""
+            author_name = author_name or "未知用户"
+            quoted_content = elem.get("content")
+            if not isinstance(quoted_content, str) or not quoted_content:
+                quoted_content = "[非文本消息]"
             quote_line = f"「引用{author_name}的消息：{quoted_content}」"
 
             # 将引用内容放在最前面
@@ -373,7 +384,7 @@ class MessageHandler:
         message_id = d.get("id", "")
         attachments = d.get("attachments") or []
         timestamp = d.get("timestamp", "")
-        mentions = d.get("mentions") or []
+        mentions = _object_list(d.get("mentions"))
         msg_elements = d.get("msg_elements") or []
 
         # 调试：打印原始 payload
@@ -648,7 +659,7 @@ class MessageHandler:
     ) -> bool:
         """判断 QQ 平台是否已确认当前群消息 @ 了 Bot。"""
         return t == EVENT_GROUP_AT_MESSAGE_CREATE or any(
-            bool(mention.get("is_you")) for mention in mentions
+            mention.get("is_you") is True for mention in mentions
         )
 
     @staticmethod
