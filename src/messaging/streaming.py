@@ -486,6 +486,13 @@ class StreamingController:
                 self.last_error = None
             return True
 
+    def _release_delayed_flush_locked(self, owner: TaskInfo | None) -> None:
+        """在持有状态锁时释放指定 flush 的句柄，不影响后来的所有者。"""
+        if self._delayed_flush_task is not owner:
+            return
+        self._delayed_flush_task = None
+        self._flush_pending = False
+
     async def end(self, text: str | None = None) -> bool:
         """发送 DONE；失败时保留状态，允许再次调用重试。"""
         current_task = asyncio.current_task()
@@ -556,9 +563,7 @@ class StreamingController:
                     )
 
         async with self._state_lock:
-            if self._delayed_flush_task is delayed_info:
-                self._delayed_flush_task = None
-                self._flush_pending = False
+            self._release_delayed_flush_locked(delayed_info)
         if parent_cancelled:
             raise asyncio.CancelledError()
 
