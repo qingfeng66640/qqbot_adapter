@@ -16,6 +16,7 @@ from src.app.plugin_system.api.log_api import get_logger
 from src.kernel.event import get_event_bus
 
 from ..known_users import get_user_nickname, record_known_user
+from ..media_diagnostics import private_media_diagnostics
 from ..ssrf_guard import is_private_url
 
 logger = get_logger("qqbot_adapter.message_handler")
@@ -528,7 +529,7 @@ class MessageHandler:
 
             else:
                 # 未知附件类型（如合并转发卡片）：记录类型名方便后续支持
-                logger.info(f"未识别的附件类型: content_type={content_type}, filename={att.get('filename', '')}, url={att_url[:80]}")
+                logger.info("收到未识别类型的附件")
                 segments.append({
                     "type": "unknown",
                     "data": {
@@ -557,20 +558,21 @@ class MessageHandler:
         try:
             # SSRF 检查（DNS 解析已异步化，不会阻塞事件循环）
             if await is_private_url(url):
-                logger.warning(f"SSRF 检查阻止下载: {url[:100]}")
+                logger.warning("SSRF 检查阻止下载附件")
                 return None
 
             # 共享 client（生产）或独立 client（测试回退）
-            if self._http_client is not None:
-                response = await self._http_client.get(url)
-            else:
-                async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-                    response = await client.get(url)
+            with private_media_diagnostics():
+                if self._http_client is not None:
+                    response = await self._http_client.get(url)
+                else:
+                    async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+                        response = await client.get(url)
             response.raise_for_status()
             data = response.content
             return base64.b64encode(data).decode("utf-8")
         except Exception:
-            logger.debug(f"下载资源失败: {url[:100]}")
+            logger.debug("下载附件资源失败")
             return None
 
     def _is_user_banned(self, user_id: str, features_config: Any) -> bool:

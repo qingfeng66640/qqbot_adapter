@@ -25,6 +25,8 @@ import httpx
 from src.app.plugin_system.api.log_api import get_logger
 from src.kernel.concurrency import get_task_manager
 
+from ..media_diagnostics import private_media_diagnostics
+
 logger = get_logger("qqbot_adapter.chunked_upload")
 
 # 分片上传默认并发数
@@ -248,12 +250,13 @@ async def _put_to_presigned_url(
 
     for attempt in range(PART_UPLOAD_MAX_RETRIES + 1):
         try:
-            response = await http_client.put(
-                presigned_url,
-                content=data,
-                headers={"Content-Length": str(len(data))},
-                timeout=PART_UPLOAD_TIMEOUT,
-            )
+            with private_media_diagnostics():
+                response = await http_client.put(
+                    presigned_url,
+                    content=data,
+                    headers={"Content-Length": str(len(data))},
+                    timeout=PART_UPLOAD_TIMEOUT,
+                )
             if not response.is_success:
                 body = response.text[:500]
                 raise RuntimeError(
