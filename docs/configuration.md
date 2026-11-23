@@ -260,6 +260,6 @@ Adapter 内的 TokenManager、Gateway、入站下载、出站发送和流式控�
 - `max_keepalive_connections` 和 `max_connections` 控制连接池规模。
 - `connect_timeout` 控制建连超时，`request_timeout` 是默认请求超时。
 - `http2 = true` 需要 `h2`，服务端不支持时由 HTTP 客户端降级。
-- 网络错误按 HTTP 重试配置执行指数退避；QQ API 返回的 4xx/5xx 状态码不会按该策略自动重试。
+- 普通 POST 只在建连失败、建连超时或连接池等待超时（请求尚未发出）时按 HTTP 重试配置退避。读写失败等结果不明的情况不重发；明确收到 HTTP 401 时最多刷新 Token 一次再重试，其它 4xx/5xx 不重试。
 
 更多诊断方法见 [故障排查](troubleshooting.md)。

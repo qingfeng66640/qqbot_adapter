@@ -816,13 +816,9 @@ class SendHandler:
     ) -> dict[str, Any]:
         """发送 POST 请求到 QQ REST API。
 
-        包含错误处理、token 过期重试、网络错误兜底重试逻辑。
-
-        - 网络错误（httpx.RequestError：ConnectError / TimeoutException / ReadError
-          / NetworkError 等）按指数退避 + 抖动重试，最多 retry_max_attempts 次
-        - 401 token 过期：刷新 token 后立即重试一次（与网络重试独立）
-        - HTTP 状态码错误（4xx/5xx）：不重试，直接抛出
-        - 429 限频：不重试，由调用方降级处理
+        只在建立连接或获取连接池连接失败、请求尚未发送时退避重试。
+        读写错误等结果不明的失败直接抛出，避免重复提交 POST。
+        收到明确的 HTTP 401 时最多刷新 Token 一次；其他 HTTP 错误不重试。
 
         Args:
             url: 完整的 API URL
@@ -836,67 +832,56 @@ class SendHandler:
             httpx.HTTPStatusError: QQ API 返回非 2xx 状态码
             httpx.RequestError: 网络/连接/超时错误（重试耗尽后抛出最后一次的异常）
         """
-        last_exception: httpx.RequestError | None = None
         total_attempts = self._retry_max_attempts + 1  # +1 因为首次不算重试
+        attempt = 0
+        refreshed = False
+        request_headers = headers
 
-        for attempt in range(total_attempts):
+        while True:
+            if self._debug_log_outbound_payload:
+                logger.debug(f"QQ API POST 请求摘要: fields={sorted(body)}")
             try:
-                if self._debug_log_outbound_payload:
-                    logger.debug(f"QQ API POST 请求体: url={url} body={body}")
-                response = await self._http_client.post(url, headers=headers, json=body)
-
-                if response.status_code == 401:
-                    # Token 过期，刷新后重试（用 headers 副本，不污染调用方栈上对象）
-                    logger.warning("Token 可能已过期，刷新后重试")
-                    await self._token_provider.fetch_token()
-                    retry_headers = {
-                        **headers,
-                        "Authorization": f"QQBot {self._token_provider.access_token}",
-                    }
-                    if self._debug_log_outbound_payload:
-                        logger.debug(f"QQ API POST 401 重试请求体: url={url} body={body}")
-                    response = await self._http_client.post(url, headers=retry_headers, json=body)
-
-                response.raise_for_status()
-
-                if response.status_code == 204 or not response.content:
-                    return {}
-
-                return response.json()
-
-            except httpx.HTTPStatusError as e:
-                # 业务错误不重试，直接记录并抛出
-                error_body = ""
-                try:
-                    error_body = e.response.text
-                except Exception:
-                    pass
-
-                if e.response.status_code == 429:
-                    # 429 响应体可能含 QQ 内部 trace，仅记 warning 不写完整 body
-                    logger.warning(f'QQ API 限频 (429) status={e.response.status_code} url={url}')
-                else:
-                    logger.error(f'QQ API 错误 status={e.response.status_code} body={error_body[:500]} url={url}')
-                raise
-            except httpx.RequestError as e:
-                last_exception = e
+                response = await self._http_client.post(url, headers=request_headers, json=body)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
                 if attempt >= self._retry_max_attempts:
                     logger.warning(
-                        f'QQ API 请求失败 type={type(e).__name__} url={url} '
-                        f'(已重试 {attempt} 次，放弃)'
+                        f'QQ API 连接失败 type={type(e).__name__} (已重试 {attempt} 次，放弃)'
                     )
                     raise
                 delay = self._compute_retry_delay(attempt)
                 logger.warning(
-                    f'QQ API 请求失败 type={type(e).__name__} url={url} '
+                    f'QQ API 连接失败 type={type(e).__name__} '
                     f'({attempt + 1}/{total_attempts})，{delay:.2f}s 后重试'
                 )
                 await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            except httpx.RequestError as e:
+                logger.warning(f'QQ API 请求失败 type={type(e).__name__}，不重试 POST')
+                raise
 
-        # 理论不可达（循环要么 return 要么 raise），防御性抛出
-        if last_exception:
-            raise last_exception
-        raise RuntimeError("unreachable")
+            if response.status_code == 401 and not refreshed:
+                # 仅明确拒绝的请求可以刷新后重发；刷新失败不能重发旧请求。
+                logger.warning("Token 可能已过期，刷新后重试")
+                await self._token_provider.fetch_token()
+                request_headers = {
+                    **headers, "Authorization": f"QQBot {self._token_provider.access_token}",
+                }
+                refreshed = True
+                continue
+
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 429:
+                    logger.warning(f'QQ API 限频 (429) status={e.response.status_code}')
+                else:
+                    logger.error(f'QQ API 错误 status={e.response.status_code}')
+                raise
+
+            if response.status_code == 204 or not response.content:
+                return {}
+            return response.json()
 
     @staticmethod
     def _passive_reply_rules(target_type: str) -> tuple[int, int]:
