@@ -214,6 +214,8 @@ QQ 官方 `/files` 接口只文档化了 `url` 平台代下载与 `upload_id` �
 
 `emoji` 里的 GIF/PNG/JPG 图片表情包按图片（`file_type=1`）发送，不等同于 QQ 原生表情 ID。图片内联数据可使用裸 base64、`base64|<payload>` 或 `data:image/{gif,jpeg,png};base64,<payload>`；Adapter 会剥离前缀、严格校验 base64 与实际 GIF/JPEG/PNG 文件签名，且不会记录完整图片数据。动画 GIF 保持原始字节，避免破坏动画。远程 URL 上传会执行 SSRF 检查；仅接受公网 HTTP(S) URL。群聊当前不发送普通文件（QQ 平台限制）；图片、视频和语音按各自媒体类型处理。媒体 URL 上传失败时，适配器会尝试将原始 URL 作为文本链接发送；Base64 媒体失败无可兜底链接，直接返回发送失败。
 
+群聊和 C2C 的分片合并均携带 `upload_id`、预上传时的 `file_type`、不含本地目录的 `file_name` 和 `srv_send_msg=false`。合并及其重试只取得上传凭据，不自动发送；媒体消息由独立的 `/messages` 请求发送。
+
 `file_info` 是与上传目标绑定、可能带有效期的不透明值。上传响应缺失、为空或类型不正确时，Adapter 不会继续发出第二阶段媒体消息。分片上传合并响应同样返回 `file_info`/`file_uuid`/`ttl`，与直传响应字段一致。
 
 本地大文件分片上传也可通过 `SendHandler.upload_media_chunked()` 对本地文件路径直接使用；该接口尚未通过 `QQBotService` 作为稳定公共接口开放。

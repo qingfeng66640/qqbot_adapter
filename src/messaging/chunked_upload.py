@@ -456,9 +456,11 @@ async def _complete_upload(
     target_type: str,
     target_id: str,
     upload_id: str,
+    file_type: int,
+    file_name: str,
     http_client: httpx.AsyncClient,
 ) -> dict[str, Any]:
-    """完成文件上传。
+    """合并已完成的分片，只获取上传凭据，不自动发信。
 
     Args:
         base_url: API 基础 URL
@@ -466,6 +468,8 @@ async def _complete_upload(
         target_type: "user" 或 "group"
         target_id: user_openid 或 group_openid
         upload_id: 上传任务 ID
+        file_type: 预上传时使用的媒体类型
+        file_name: 预上传时使用的文件名，不含本地目录
         http_client: 共享的 httpx.AsyncClient
 
     Returns:
@@ -476,7 +480,12 @@ async def _complete_upload(
     else:
         path = f"/v2/users/{target_id}/files"
 
-    body = {"upload_id": upload_id}
+    body = {
+        "upload_id": upload_id,
+        "file_type": file_type,
+        "file_name": file_name,
+        "srv_send_msg": False,
+    }
 
     for attempt in range(COMPLETE_UPLOAD_MAX_RETRIES + 1):
         try:
@@ -647,7 +656,10 @@ async def chunked_upload(
 
     # 5. 完成文件上传
     token = await token_provider()
-    result = await _complete_upload(base_url, token, target_type, target_id, upload_id, http_client)
+    result = await _complete_upload(
+        base_url, token, target_type, target_id,
+        upload_id, file_type, file_name, http_client,
+    )
 
     logger.info(
         f"上传完成: file_uuid={result.get('file_uuid', '')}, "
