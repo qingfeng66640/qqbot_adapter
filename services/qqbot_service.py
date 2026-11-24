@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from src.app.plugin_system.base import BaseService
 from src.kernel.logger import get_logger
@@ -19,6 +19,9 @@ from ..src.known_users import (
     list_known_users,
     remove_known_user,
 )
+
+if TYPE_CHECKING:
+    from ..plugin import QQBotAdapterPlugin
 
 logger = get_logger("qqbot_adapter.service")
 
@@ -305,6 +308,11 @@ class QQBotService(BaseService):
             }
 
     # ============ 健康状态 ============
+
+    async def wait_until_ready(self, *, timeout: float) -> bool:
+        """在本地等待启动就绪；不发网络请求，也不吞掉调用方的取消。"""
+        plugin = cast("QQBotAdapterPlugin", self.plugin)
+        return await plugin.wait_until_ready(timeout=timeout)
 
     async def get_status(self) -> dict[str, Any]:
         """获取适配器运行状态。

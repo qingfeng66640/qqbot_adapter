@@ -312,6 +312,152 @@ async def test_startup_failures_never_bind_adapter(
     assert all(client.is_closed for client in offline_runtime.clients)
 
 
+@pytest.fixture
+def readiness_manager(
+    monkeypatch: pytest.MonkeyPatch, plugin_module: ModuleType, offline_runtime: SimpleNamespace,
+) -> tuple[Any, Any, str]:
+    """Keep the real start/active registration sequence, using isolated framework globals."""
+    from src.core.components.base import adapter as base_adapter
+    from src.core.components.state_manager import StateManager
+    from src.core.managers import adapter_manager
+    from src.core.transport.sink import sink_manager
+
+    def no_sink() -> None:
+        """Match a framework without a configured transport sink."""
+        raise RuntimeError("no test sink")
+
+    plugin = plugin_module.QQBotAdapterPlugin(make_config())
+    manager = adapter_manager.AdapterManager()
+    state = StateManager()
+    monkeypatch.setattr(adapter_manager, "_global_adapter_manager", manager)
+    monkeypatch.setattr(adapter_manager, "_get_plugin_manager", lambda: SimpleNamespace(get_plugin=lambda _: plugin))
+    monkeypatch.setattr(adapter_manager, "get_global_registry", lambda: {"qqbot_adapter:adapter:qqbot_adapter": plugin_module.QQBotAdapter})
+    monkeypatch.setattr(adapter_manager, "get_global_state_manager", lambda: state)
+    monkeypatch.setattr(base_adapter, "get_task_manager", lambda: offline_runtime.tasks.manager)
+    monkeypatch.setattr(sink_manager, "get_sink_manager", no_sink)
+    return QQBotService(plugin=plugin), manager, "qqbot_adapter:adapter:qqbot_adapter"
+
+
+async def test_service_waits_for_gateway_and_framework_publication(
+    readiness_manager: tuple[Any, Any, str], offline_runtime: SimpleNamespace,
+) -> None:
+    """A dependent may wait before startup, but must not run before the real manager publishes the adapter."""
+    service, manager, signature = readiness_manager
+    offline_runtime.connect_gate = asyncio.Event()
+    cancelled = asyncio.create_task(service.wait_until_ready(timeout=10.0))
+    surviving = asyncio.create_task(service.wait_until_ready(timeout=10.0))
+    starting = asyncio.create_task(manager.start_adapter(signature))
+    try:
+        await asyncio.wait_for(offline_runtime.connection_started.wait(), timeout=2.0)
+        assert manager.get_adapter(signature) is None
+        assert not cancelled.done()
+        assert not surviving.done()
+        assert await service.wait_until_ready(timeout=0) is False
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        offline_runtime.connect_gate.set()
+        assert await asyncio.wait_for(surviving, timeout=2.0) is True
+        assert manager.get_adapter(signature) is service.plugin.adapter
+        assert await starting is True
+        assert await service.wait_until_ready(timeout=0) is True
+    finally:
+        offline_runtime.connect_gate.set()
+        await starting
+        for waiter in (cancelled, surviving):
+            if not waiter.done():
+                waiter.cancel()
+        await asyncio.gather(cancelled, surviving, return_exceptions=True)
+        if manager.get_adapter(signature) is not None:
+            assert await manager.stop_adapter(signature) is True
+    assert await service.wait_until_ready(timeout=0) is False
+
+
+async def test_service_waiter_settles_on_start_failure_and_next_start_can_succeed(
+    readiness_manager: tuple[Any, Any, str], offline_runtime: SimpleNamespace,
+) -> None:
+    """Failed allocation wakes existing waiters, and a fresh generation can become ready."""
+    service, manager, signature = readiness_manager
+    offline_runtime.token_status = 503
+    waiter = asyncio.create_task(service.wait_until_ready(timeout=10.0))
+    try:
+        assert await manager.start_adapter(signature) is False
+        assert await asyncio.wait_for(waiter, timeout=2.0) is False
+        assert await service.wait_until_ready(timeout=0) is False
+        assert manager.get_adapter(signature) is None
+        offline_runtime.token_status = 200
+        assert await manager.start_adapter(signature) is True
+        assert await service.wait_until_ready(timeout=0) is True
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        if manager.get_adapter(signature) is not None:
+            assert await manager.stop_adapter(signature) is True
+
+
+@pytest.mark.parametrize("timeout", [-1.0, float("inf"), float("nan")])
+async def test_service_rejects_unbounded_readiness_timeout(
+    plugin_module: ModuleType, timeout: float,
+) -> None:
+    """A startup waiter must have a finite, non-negative budget."""
+    service = QQBotService(plugin=plugin_module.QQBotAdapterPlugin(make_config()))
+    with pytest.raises(ValueError, match="timeout"):
+        await service.wait_until_ready(timeout=timeout)
+
+
+async def test_service_rechecks_active_instance_and_does_not_accept_next_generation(
+    monkeypatch: pytest.MonkeyPatch, plugin_module: ModuleType, offline_runtime: SimpleNamespace,
+) -> None:
+    """A waiter woken by a failed generation cannot accept a different active adapter."""
+    plugin = plugin_module.QQBotAdapterPlugin(make_config())
+    service = QQBotService(plugin=plugin)
+    assert await service.wait_until_ready(timeout=0) is False
+    old = plugin_module.QQBotAdapter(None, plugin)
+    old_lease = await plugin.begin_allocation(old)
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    wait_for_settlement = plugin._startup_settled.wait
+
+    async def delayed_wait() -> bool:
+        """Hold just the old waiter after its startup signal arrives."""
+        entered.set()
+        settled = await wait_for_settlement()
+        await resume.wait()
+        return settled
+
+    monkeypatch.setattr(plugin._startup_settled, "wait", delayed_wait)
+    waiter = asyncio.create_task(service.wait_until_ready(timeout=10.0))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    try:
+        await plugin.finish_allocation(old_lease, success=False)
+        await plugin.request_stop(old)
+        new = plugin_module.QQBotAdapter(None, plugin)
+        new_lease = await plugin.begin_allocation(new)
+        new._gateway = SimpleNamespace(is_connected=True)
+        new._send_handler = object()
+        plugin.bind_adapter(new)
+        await plugin.finish_allocation(new_lease, success=True)
+        # READY + the plugin binding alone is not the framework's active registration.
+        monkeypatch.setattr(plugin_module.adapter_api, "get_adapter", lambda _: old)
+        assert await service.wait_until_ready(timeout=0) is False
+        monkeypatch.setattr(plugin_module.adapter_api, "get_adapter", lambda _: new)
+        assert await service.wait_until_ready(timeout=0) is True
+        new._gateway.is_connected = False
+        assert await service.wait_until_ready(timeout=0) is False
+        new._gateway.is_connected = True
+        new._send_handler = None
+        assert await service.wait_until_ready(timeout=0) is False
+        new._send_handler = object()
+        assert await service.wait_until_ready(timeout=0) is True
+        resume.set()
+        assert await asyncio.wait_for(waiter, timeout=2.0) is False
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
 @pytest.mark.parametrize("client_state", ["absent", "closed"])
 async def test_reconnect_requires_an_open_shared_client(
     plugin_module: ModuleType, offline_runtime: SimpleNamespace, client_state: str,

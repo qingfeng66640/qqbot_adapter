@@ -14,11 +14,13 @@
 from __future__ import annotations
 
 import asyncio
+from math import isfinite
 from typing import Any, cast
 
 import httpx
 from mofox_wire import CoreSink, MessageEnvelope
 
+from src.app.plugin_system.api import adapter_api
 from src.app.plugin_system.api.log_api import get_logger
 from src.core.components.base import BaseAdapter, BasePlugin, PlatformSendResult
 from src.core.components.loader import register_plugin
@@ -625,6 +627,7 @@ class QQBotAdapterPlugin(BasePlugin):
         # _adapter 由 loader 在实例化 QQBotAdapter 后注入
         self._adapter: QQBotAdapter | None = None
         self._lifecycle_lock = asyncio.Lock()
+        self._startup_settled = asyncio.Event()
         self._phase = LifecyclePhase.NEW
         self._load_epoch = 0
         self._gateway_generation = 0
@@ -641,6 +644,27 @@ class QQBotAdapterPlugin(BasePlugin):
     def load_epoch(self) -> int:
         """返回当前插件运行代次。"""
         return self._load_epoch
+
+    async def wait_until_ready(self, *, timeout: float) -> bool:
+        """等待当前（或首次）启动结算，再核对真实可用的 Adapter 实例。"""
+        if not isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout 必须为非负有限秒数")
+        settled = self._startup_settled
+        try:
+            async with asyncio.timeout(timeout):
+                await settled.wait()
+        except TimeoutError:
+            return False
+        adapter = self.adapter
+        if settled is not self._startup_settled or self._phase != LifecyclePhase.RUNNING or adapter is None:
+            return False
+        gateway = adapter.gateway
+        return (
+            gateway is not None
+            and gateway.is_connected
+            and adapter.send_handler is not None
+            and adapter_api.get_adapter("qqbot_adapter:adapter:qqbot_adapter") is adapter
+        )
 
     async def begin_allocation(self, adapter: QQBotAdapter) -> AllocationLease:
         """登记完整启动租约；外部 start 等旧代 quiescent 后再分配。"""
@@ -663,6 +687,9 @@ class QQBotAdapterPlugin(BasePlugin):
                 elif self._phase == LifecyclePhase.STARTING:
                     raise RuntimeError("QQ Bot 适配器生命周期正忙，不能重复启动")
                 else:
+                    if self._startup_settled.is_set():
+                        # 保留首批等待者；重启则更换信号，旧代等待者不能复用新代。
+                        self._startup_settled = asyncio.Event()
                     self._load_epoch += 1
                     self._gateway_generation = 0
                     self._termination = None
@@ -699,6 +726,9 @@ class QQBotAdapterPlugin(BasePlugin):
                 self._allocation = None
                 if success and self._phase == LifecyclePhase.STARTING:
                     self._phase = LifecyclePhase.RUNNING
+                # 正常 start 返回后，框架在下一次 await 前同步登记活跃实例。
+                # wait_until_ready 仍会核对登记结果，直接调用加载钩子不会误报就绪。
+                self._startup_settled.set()
             if not lease.done.done():
                 lease.done.set_result(None)
 
@@ -759,6 +789,7 @@ class QQBotAdapterPlugin(BasePlugin):
                 if self._allocation is not None:
                     self._allocation.revoked = True
                 self._phase = LifecyclePhase.STOPPING
+                self._startup_settled.set()
                 operation = new_shutdown_operation(
                     adapter, self._load_epoch, self._gateway_generation
                 )

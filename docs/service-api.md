@@ -44,6 +44,14 @@ if not result["success"]:
 | `send_proactive_image(target_type, target_id, image_data)` | 主动发送图片 | `dict` |
 | `start_streaming(user_openid, initial_text, event_id="", msg_id="")` | 启动实验性 C2C 流式会话 | `dict` |
 | `get_status()` | 查询 Adapter 运行状态 | `dict` |
+| `wait_until_ready(timeout=...)` | 有界等待 Adapter 启动就绪 | `bool` |
+
+### 等待 Adapter 就绪
+
+插件依赖只保证加载顺序，不保证 Adapter 的网关已就绪。依赖方可在**自己的后台任务**中调用 `await service.wait_until_ready(timeout=60.0)`，不要在阻塞框架插件加载的钩子里等待。
+
+- `timeout` 是非负有限秒数，`0` 表示立即检查。超时、启动失败、停止或旧运行代次返回 `False`；调用方取消会继续传播。
+- 返回 `True` 表示当前 Adapter 已收到网关 `READY`、发送处理器可用，且框架已登记该活跃实例。该结果不承诺后续连接一直可用，也不发起或重试 QQ 请求。
 
 ## 已知用户
 
