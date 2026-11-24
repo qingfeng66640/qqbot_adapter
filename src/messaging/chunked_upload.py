@@ -18,7 +18,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
-from typing import Any, Callable, Awaitable
+from collections.abc import Awaitable, Callable, Coroutine
+from functools import partial
+from typing import Any, TypeVar
 
 import httpx
 
@@ -28,6 +30,8 @@ from src.kernel.concurrency import get_task_manager
 from ..media_diagnostics import private_media_diagnostics
 
 logger = get_logger("qqbot_adapter.chunked_upload")
+
+_FileResult = TypeVar("_FileResult")
 
 # 分片上传默认并发数
 DEFAULT_CONCURRENT_PARTS = 1
@@ -207,6 +211,68 @@ def _validate_upload_prepare(
     return upload_id, block_size, parts, index_base
 
 
+async def _drain_futures(*futures: asyncio.Future[Any]) -> bool:
+    """等待本次上传的对象结束，记录清理期间追加的父任务取消。"""
+    cancelled = False
+    while pending := [future for future in futures if not future.done()]:
+        try:
+            # wait 被取消时不会把取消转发给仍在收尾的 Future。
+            await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+    for future in futures:
+        if not future.cancelled():
+            future.exception()
+    return cancelled
+
+
+async def _run_file_io(operation: Callable[[], _FileResult]) -> _FileResult:
+    """在线程池执行文件操作，取消时等文件句柄实际关闭后再退出。"""
+    future = asyncio.get_running_loop().run_in_executor(None, operation)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        await _drain_futures(future)
+        raise
+
+
+async def _upload_batch(
+    parts: list[dict[str, Any]],
+    upload_part: Callable[[dict[str, Any]], Coroutine[Any, Any, tuple[int, int]]],
+) -> list[tuple[int, int]]:
+    """只提交当前批；异常或取消时先收尾本批，再结束上传。"""
+    manager = get_task_manager()
+    tasks: list[asyncio.Task[tuple[int, int]]] = []
+    results: asyncio.Future[list[tuple[int, int]]] | None = None
+    try:
+        for part in parts:
+            coroutine = upload_part(part)
+            try:
+                info = manager.create_task(coroutine, name=f"qqbot_chunked_upload_part_{part['index']}")
+            except BaseException:
+                coroutine.close()
+                raise
+            if info.task is None:
+                coroutine.close()
+                raise RuntimeError("分片上传任务未启动")
+            tasks.append(info.task)
+
+        # 由本批显式取消子任务，避免 gather 转发父任务的重复取消。
+        results = asyncio.gather(*tasks)
+        return await asyncio.shield(results)
+    except BaseException:
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        # 等全部分片退出，同时取回 gather 可能持有的异常。
+        futures: list[asyncio.Future[Any]] = list(tasks)
+        if results is not None:
+            futures.append(results)
+        if await _drain_futures(*futures):
+            raise asyncio.CancelledError from None
+        raise
+
+
 async def _read_file_chunk(
     file_path: str, offset: int, length: int
 ) -> bytes:
@@ -220,14 +286,13 @@ async def _read_file_chunk(
     Returns:
         分片数据
     """
-    loop = asyncio.get_running_loop()
-
     def _read() -> bytes:
+        """在线程中打开、读取并关闭当前文件句柄。"""
         with open(file_path, "rb") as f:
             f.seek(offset)
             return f.read(length)
 
-    return await loop.run_in_executor(None, _read)
+    return await _run_file_io(_read)
 
 
 async def _put_to_presigned_url(
@@ -529,6 +594,7 @@ async def chunked_upload(
 
     Raises:
         UploadDailyLimitExceededError: 文件超过每日累积上传限制
+        asyncio.CancelledError: 等本地文件操作和当前分片任务结束后传播；不撤销已发请求。
     """
     # 1. 检查文件
     if not os.path.isfile(file_path):
@@ -553,9 +619,9 @@ async def chunked_upload(
         f"type={file_type}, target={target_type}:{target_id}"
     )
 
-    # 2. 计算文件哈希（包装到线程池避免阻塞事件循环）
+    # 2. 计算文件哈希（取消时同样要等实际文件读操作退出）
     logger.info("计算文件哈希...")
-    hashes = await asyncio.to_thread(_compute_file_hashes, file_path, file_size)
+    hashes = await _run_file_io(partial(_compute_file_hashes, file_path, file_size))
     logger.debug(
         f"文件哈希: md5={hashes['md5'][:16]}..., "
         f"sha1={hashes['sha1'][:16]}..., "
@@ -634,15 +700,9 @@ async def chunked_upload(
 
         return 1, length
 
-    # 创建任务列表
-    tasks = [upload_part(part) for part in parts]
-
-    # 分批并发执行（纳入 task_manager 统一追踪，便于 WatchDog 监控）
-    tm = get_task_manager()
-    for i in range(0, len(tasks), concurrency):
-        batch = tasks[i : i + concurrency]
-        # 批次内串行 await，结果按完成顺序聚合（无 nonlocal 竞跑）
-        results = await tm.gather(*batch, group_name="qqbot_chunked_upload")
+    # 逐批创建并收束任务；失败或取消时，未执行的批次不会产生协程。
+    for i in range(0, len(parts), concurrency):
+        results = await _upload_batch(parts[i : i + concurrency], upload_part)
         for count, size in results:
             completed_parts += count
             uploaded_bytes += size
@@ -651,6 +711,8 @@ async def chunked_upload(
                 await on_progress(ChunkedUploadProgress(
                     completed_parts, total_parts, uploaded_bytes, file_size,
                 ))
+                # 回调可能只请求取消就返回；先交付取消，再进入下一批或合并。
+                await asyncio.sleep(0)
 
     logger.info(f"所有 {total_parts} 个分片上传完成，正在完成上传...")
 
