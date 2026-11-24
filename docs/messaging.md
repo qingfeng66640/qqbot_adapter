@@ -58,6 +58,19 @@ message_info["extra"]["bot_was_mentioned"] = True
 
 这是当前消息的提及状态，不是 Bot 账号身份；它不会覆盖稳定的 `ChatStream.bot_id`，也不携带 Bot 的群内 `member_openid`。Adapter 只提供信号，具体回复策略由消费者决定。
 
+## 入站卡片结构化信息
+
+C2C、`GROUP_AT_MESSAGE_CREATE` 和 `GROUP_MESSAGE_CREATE` 的 `ark_data` 规范化后写入
+`message_info.extra["qq_ark"]`，经框架转换后位于 `Message.extra["qq_ark"]`。
+该对象使用 `schema_version=1`，保留有界的 `ark_type`、`ark_name`、`prompt` 和白名单 `fields`。
+未知卡片类型只作不透明标识保留，畸形或超大数据不会导致整条消息接收失败。
+
+已有正文与附件继续按原路径处理；只有正文为空时才补一段简短摘要，避免重复平台摘要。
+`picture` 有附件时不重复下载，只有 `preview` 时保留元数据而不自动抓取链接，也不宣称已转换成可供视觉识别的图片。
+卡片字段都是不可信用户内容，不是系统指令或已审核URL。
+
+Adapter 不因此新增图文卡片发送或素材管理业务，不新增全局消息段类型，不把出站 `msg_type=8` 套作入站消息类型。新卡片发送由 Expand 的 `send_tuwen_card()` 承担。
+
 ## Interaction 事件出口
 
 要接收 `INTERACTION_CREATE`，`connection.intents` 必须包含 `INTERACTION (1 << 26)`。与默认的 `GROUP_AND_C2C_EVENT (1 << 25)` 同时启用时，组合值为 `100663296`。Adapter 不会静默修改该配置。

@@ -1,6 +1,8 @@
+"""QQ 入站处理及框架消息转换的离线回归测试。"""
 from __future__ import annotations
 
 import base64
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -691,3 +693,228 @@ async def test_optional_quote_fields_do_not_drop_reply_or_replace_current_refere
     assert envelope["message_segment"]["data"] == expected
     assert envelope["message_info"]["extra"]["qq_ref_idx"] == "current"
     assert envelope["metadata"]["qq_event_id"] == "message"
+
+
+@pytest.fixture(params=[
+    "C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE",
+])
+def ark_event_type(request: pytest.FixtureRequest) -> str:
+    """让卡片回归测试经过三种真实 Dispatch 分支。"""
+    return request.param
+
+
+@pytest.fixture
+def ark_event_payload(ark_event_type: str) -> dict[str, Any]:
+    """按官方事件结构提供脱敏卡片与独立被动回复/引用标识。"""
+    author_key = (
+        "user_openid" if ark_event_type == "C2C_MESSAGE_CREATE" else "member_openid"
+    )
+    payload: dict[str, Any] = {
+        "id": "ark-message-id",
+        "author": {author_key: "user", "username": "Alice"},
+        "content": "平台已有摘要",
+        "message_type": 3,
+        "timestamp": "2026-07-21T10:01:00+08:00",
+        "message_scene": {
+            "ext": ["msg_idx=ark-ref", "auth_token=not-for-extra"],
+        },
+        "ark_data": {
+            "ark_type": "picture",
+            "ark_name": "图片",
+            "prompt": "图片摘要",
+            "fields": {
+                "title": "标题", "preview": "http://127.0.0.1/private.png",
+            },
+        },
+    }
+    if ark_event_type != "C2C_MESSAGE_CREATE":
+        payload["group_openid"] = "group"
+    return payload
+
+
+@pytest.fixture
+def ark_handler(monkeypatch: pytest.MonkeyPatch) -> MessageHandler:
+    """替换用户存储和下载边界，不替换真实消息处理或 converter。"""
+    monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
+    handler = MessageHandler(http_client=MagicMock())
+    monkeypatch.setattr(
+        handler, "_download_as_base64", AsyncMock(return_value="aW1hZ2U="),
+    )
+    return handler
+
+
+async def test_ark_survives_all_handlers_and_real_converter(
+    ark_event_type: str,
+    ark_event_payload: dict[str, Any],
+    ark_handler: MessageHandler,
+    features: SimpleNamespace,
+) -> None:
+    """已有正文不重复，extra 与消息 ID、引用索引、被动回复元数据均保留。"""
+    features.require_mention = False
+    envelope = await ark_handler.convert(
+        ark_event_type, ark_event_payload, "qq", features,
+    )
+    assert envelope is not None
+    assert envelope["message_segment"] == {"type": "text", "data": "平台已有摘要"}
+    extra = envelope["message_info"]["extra"]
+    assert extra["qq_ark"] == {"schema_version": 1, **ark_event_payload["ark_data"]}
+    assert extra["qq_ref_idx"] == "ark-ref"
+    assert "auth_token" not in json.dumps(extra)
+    assert envelope["message_info"]["message_id"] == "ark-message-id"
+    metadata = envelope["metadata"]
+    assert metadata["qq_event_id"] == "ark-message-id"
+    assert metadata["qq_event_type"] == ark_event_type
+    assert metadata["qq_timestamp"] == ark_event_payload["timestamp"]
+    if ark_event_type == "C2C_MESSAGE_CREATE":
+        assert metadata["qq_user_openid"] == "user"
+    else:
+        assert metadata["qq_group_openid"] == "group"
+        assert metadata["qq_member_openid"] == "user"
+        assert extra["bot_was_mentioned"] is (ark_event_type == "GROUP_AT_MESSAGE_CREATE")
+    ark_handler._download_as_base64.assert_not_awaited()
+
+    message = await MessageConverter().envelope_to_message(envelope, recognize_media=False)
+    assert message.extra["qq_ark"] == extra["qq_ark"]
+    assert message.extra["qq_ref_idx"] == "ark-ref"
+    assert message.message_id == "ark-message-id"
+    assert message.content == "平台已有摘要"
+
+
+@pytest.mark.parametrize("body", [{}, {"content": ""}, {"content": " \n\t"}, {"content": None}])
+async def test_ark_summary_only_when_body_is_unavailable(
+    ark_event_type: str,
+    ark_event_payload: dict[str, Any],
+    ark_handler: MessageHandler,
+    features: SimpleNamespace,
+    body: dict[str, Any],
+) -> None:
+    """缺少、空白及 null 正文只补一段短摘要，不下载 preview 或虚构图片段。"""
+    features.require_mention = False
+    ark_event_payload.pop("content")
+    ark_event_payload.update(body)
+    envelope = await ark_handler.convert(
+        ark_event_type, ark_event_payload, "qq", features,
+    )
+    assert envelope is not None
+    assert envelope["message_segment"] == {"type": "text", "data": "[卡片消息] 图片：图片摘要"}
+    ark_handler._download_as_base64.assert_not_awaited()
+
+
+@pytest.mark.parametrize("content", ["", "原有正文"])
+async def test_picture_attachments_are_not_duplicated(
+    ark_event_type: str,
+    ark_event_payload: dict[str, Any],
+    ark_handler: MessageHandler,
+    features: SimpleNamespace,
+    content: str,
+) -> None:
+    """picture 与附件同时存在时，仍仅走一次既有附件下载路径。"""
+    features.require_mention = False
+    url = "https://example.test/photo.png"
+    ark_event_payload["content"] = content
+    ark_event_payload["ark_data"]["fields"]["preview"] = url
+    ark_event_payload["attachments"] = [{"content_type": "image/png", "url": url}]
+    envelope = await ark_handler.convert(
+        ark_event_type, ark_event_payload, "qq", features,
+    )
+    assert envelope is not None
+    ark_handler._download_as_base64.assert_awaited_once_with(url)
+    # MessageBuilder 的多段结果是平铺列表；精确断言仅一段正文和一个图片附件。
+    assert envelope["message_segment"] == [
+        {"type": "text", "data": content or "[卡片消息] 图片：图片摘要"},
+        {"type": "image", "data": "aW1hZ2U="},
+    ]
+    assert envelope["message_info"]["extra"]["qq_ark"]["fields"]["preview"] == url
+
+
+@pytest.mark.parametrize("ark_data", [None, [], "not-an-object", {"fields": {"title": []}}])
+async def test_malformed_ark_does_not_lose_message(
+    ark_event_type: str,
+    ark_event_payload: dict[str, Any],
+    ark_handler: MessageHandler,
+    features: SimpleNamespace,
+    ark_data: object,
+) -> None:
+    """不可用卡片对象不影响原文、被动回复标识或正常消息入站。"""
+    features.require_mention = False
+    ark_event_payload["ark_data"] = ark_data
+    envelope = await ark_handler.convert(
+        ark_event_type, ark_event_payload, "qq", features,
+    )
+    assert envelope is not None
+    assert envelope["message_segment"] == {"type": "text", "data": "平台已有摘要"}
+    assert "qq_ark" not in envelope["message_info"]["extra"]
+    assert envelope["metadata"]["qq_event_id"] == "ark-message-id"
+
+
+async def test_oversized_unknown_ark_is_bounded_in_every_handler(
+    ark_event_type: str,
+    ark_event_payload: dict[str, Any],
+    ark_handler: MessageHandler,
+    features: SimpleNamespace,
+) -> None:
+    """未知超大卡片不会递归展开、映射成 picture 或丢弃整条消息。"""
+    features.require_mention = False
+    nested: object = "leaf"
+    for _ in range(2000):
+        nested = [nested]
+    ark_event_payload["content"] = ""
+    ark_event_payload["ark_data"] = {
+        "ark_type": "future" * 1000,
+        "prompt": "大" * 10000,
+        "fields": {"title": nested, "preview": "https://example.test/" + "x" * 10000},
+    }
+    envelope = await ark_handler.convert(
+        ark_event_type, ark_event_payload, "qq", features,
+    )
+    assert envelope is not None
+    ark = envelope["message_info"]["extra"]["qq_ark"]
+    assert ark["ark_type"] == ("future" * 1000)[:64]
+    assert "title" not in ark["fields"]
+    assert len(json.dumps(ark, ensure_ascii=True).encode("ascii")) <= 8192
+    assert len(envelope["message_segment"]["data"]) <= 160
+    ark_handler._download_as_base64.assert_not_awaited()
+
+
+async def test_ark_preserves_mentions_and_existing_quotes(
+    ark_event_type: str,
+    ark_event_payload: dict[str, Any],
+    ark_handler: MessageHandler,
+    features: SimpleNamespace,
+) -> None:
+    """引用文本与群提及处理保持原有路径，不额外拼接卡片摘要。"""
+    features.require_mention = False
+    ark_event_payload["content"] = "hi <@ABC>"
+    ark_event_payload["mentions"] = [{"id": "ABC", "username": "Bob"}]
+    ark_event_payload["msg_elements"] = [{"author": {"username": "Carol"}, "content": "引用原文"}]
+    envelope = await ark_handler.convert(
+        ark_event_type, ark_event_payload, "qq", features,
+    )
+    assert envelope is not None
+    body = "hi <@ABC>" if ark_event_type == "C2C_MESSAGE_CREATE" else "hi @<Bob：ABC>"
+    assert envelope["message_segment"] == {"type": "text", "data": f"「引用Carol的消息：引用原文」\n{body}"}
+    assert "qq_ark" in envelope["message_info"]["extra"]
+
+
+@pytest.mark.parametrize("message_type", [0, 3, 8, None])
+async def test_ark_is_parsed_by_shape_not_outbound_message_type(
+    ark_event_type: str,
+    ark_event_payload: dict[str, Any],
+    ark_handler: MessageHandler,
+    features: SimpleNamespace,
+    message_type: object,
+) -> None:
+    """只消费实际 ark_data，不借用出站 msg_type=8 推断或构造入站卡片。"""
+    features.require_mention = False
+    ark_event_payload["message_type"] = message_type
+    envelope = await ark_handler.convert(
+        ark_event_type, ark_event_payload, "qq", features,
+    )
+    assert envelope is not None
+    assert envelope["message_info"]["extra"]["qq_ark"]["ark_type"] == "picture"
+    ark_event_payload.pop("ark_data")
+    envelope = await ark_handler.convert(
+        ark_event_type, ark_event_payload, "qq", features,
+    )
+    assert envelope is not None
+    assert "qq_ark" not in envelope["message_info"]["extra"]

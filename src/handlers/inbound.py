@@ -17,6 +17,7 @@ from src.kernel.event import get_event_bus
 
 from ..known_users import get_user_nickname, record_known_user
 from ..media_diagnostics import private_media_diagnostics
+from ..messaging.ark_payload import normalize_ark_data, summarize_ark_data
 from ..ssrf_guard import is_private_url
 
 logger = get_logger("qqbot_adapter.message_handler")
@@ -308,7 +309,8 @@ class MessageHandler:
             manual_map = self._parse_alias_map(features_config)
             learned = await get_user_nickname(account_id, user_openid, manual_map)
             username = learned or f"QQ用户_{user_openid[:8]}"
-        content = d.get("content", "")
+        raw_content = d.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
         message_id = d.get("id", "")
         attachments = d.get("attachments") or []
         timestamp = d.get("timestamp", "")
@@ -332,7 +334,12 @@ class MessageHandler:
         if not self._check_private_list(user_openid, features_config):
             return None
 
-        # 处理附件（下载图片/语音等）
+        # 卡片仅保留有界元数据；已有正文（含引用）不重复添加摘要。
+        ark = normalize_ark_data(d.get("ark_data"))
+        if ark is not None and not content.strip():
+            content = summarize_ark_data(ark)
+
+        # 处理附件（下载图片/语音等），不从卡片 preview 构造附件。
         segments = await self._build_segments(content, attachments)
 
         builder = (
@@ -352,7 +359,10 @@ class MessageHandler:
 
         envelope = builder.build()
         message_info = envelope["message_info"]
-        message_info.setdefault("extra", {})["qq_ref_idx"] = _extract_message_ref_idx(d)
+        extra = message_info.setdefault("extra", {})
+        extra["qq_ref_idx"] = _extract_message_ref_idx(d)
+        if ark is not None:
+            extra["qq_ark"] = ark
 
         # 存储原始数据用于被动回复
         if "metadata" not in envelope:
@@ -379,7 +389,8 @@ class MessageHandler:
         author = d.get("author", {})
         member_openid = author.get("member_openid", "")
         username = author.get("username", "") or f"群成员_{member_openid[:8]}"
-        content = d.get("content", "").strip()
+        raw_content = d.get("content")
+        content = raw_content.strip() if isinstance(raw_content, str) else ""
         group_openid = d.get("group_openid", "")
         message_id = d.get("id", "")
         attachments = d.get("attachments") or []
@@ -419,6 +430,11 @@ class MessageHandler:
         if not self._check_group_list(group_openid, features_config):
             return None
 
+        # 两种群事件与 C2C 共用卡片规范化，不改变附件和提及处理。
+        ark = normalize_ark_data(d.get("ark_data"))
+        if ark is not None and not content.strip():
+            content = summarize_ark_data(ark)
+
         # 处理附件
         segments = await self._build_segments(content, attachments)
 
@@ -443,6 +459,8 @@ class MessageHandler:
         extra = message_info.setdefault("extra", {})
         extra["bot_was_mentioned"] = bot_was_mentioned
         extra["qq_ref_idx"] = _extract_message_ref_idx(d)
+        if ark is not None:
+            extra["qq_ark"] = ark
 
         # 存储原始数据用于被动回复
         if "metadata" not in envelope:
