@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mofox_wire.builder import MessageBuilder
 
 from src.core.transport.message_receive.converter import MessageConverter
 from src.kernel.event import EventDecision, get_event_bus
@@ -44,6 +45,74 @@ async def test_inbound_diagnostics_log_structure_only(
     assert "payload_fields=3" in getattr(logger, level).call_args.args[0]
     for marker in ("synthetic-message-body", "synthetic-avatar", "synthetic-auth"):
         assert marker not in str(logger.mock_calls)
+
+
+async def test_conversion_preserves_existing_wire_metadata(monkeypatch: pytest.MonkeyPatch, features) -> None:
+    """转换真实消息时保留 wire builder 已附带的追踪 metadata。"""
+    metadata = {"trace_id": "synthetic-trace", "qq_event_id": "stale-event"}
+    builders: list[MessageBuilder] = []
+    record = AsyncMock()
+
+    def traced_builder() -> MessageBuilder:
+        """只在构造入口附加追踪信息，其余 builder 行为保持真实。"""
+        builder = MessageBuilder().metadata(metadata)
+        builders.append(builder)
+        return builder
+
+    monkeypatch.setattr(inbound_module, "MessageBuilder", traced_builder)
+    monkeypatch.setattr(inbound_module, "record_known_user", record)
+    features.require_mention = False
+    envelope = await MessageHandler().convert(
+        "C2C_MESSAGE_CREATE",
+        {
+            "id": "new-event", "author": {"user_openid": "synthetic-user", "username": "Synthetic"},
+            "content": "hello", "timestamp": "2026-01-01T00:00:00Z",
+            "message_scene": {"ext": ["msg_idx=synthetic-ref"]},
+        },
+        "qq", features, "synthetic-account",
+    )
+
+    assert envelope is not None
+    assert len(builders) == 1
+    assert envelope["message_segment"] == {"type": "text", "data": "hello"}
+    assert envelope["message_info"]["extra"]["qq_ref_idx"] == "synthetic-ref"
+    assert envelope["metadata"] == {
+        "trace_id": "synthetic-trace", "qq_event_id": "new-event",
+        "qq_event_type": "C2C_MESSAGE_CREATE", "qq_timestamp": "2026-01-01T00:00:00Z",
+        "qq_user_openid": "synthetic-user",
+    }
+    record.assert_awaited_once_with("synthetic-account", "c2c", "synthetic-user", "Synthetic")
+
+
+@pytest.mark.parametrize("scene", ["group", "private"])
+@pytest.mark.parametrize(
+    ("mode", "listed", "allowed"),
+    [("blacklist", True, False), ("blacklist", False, True),
+     ("whitelist", True, True), ("whitelist", False, False)],
+)
+async def test_black_and_white_lists_at_dispatch_boundary(
+    monkeypatch: pytest.MonkeyPatch, features: SimpleNamespace,
+    scene: str, mode: str, listed: bool, allowed: bool,
+) -> None:
+    """群聊和私聊名单都在消息转换边界生效，数字 ID 与字符串一致。"""
+    monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
+    monkeypatch.setattr(inbound_module, "get_user_nickname", AsyncMock(return_value=""))
+    setattr(features, f"{scene}_list_type", mode)
+    setattr(features, f"{scene}_list", [123 if listed else 456])
+    payload: dict[str, Any] = {"id": "synthetic-event", "content": "hello"}
+    if scene == "group":
+        payload.update(group_openid="123", author={"member_openid": "synthetic-member"})
+        event = "GROUP_AT_MESSAGE_CREATE"
+    else:
+        payload["author"] = {"user_openid": "123"}
+        event = "C2C_MESSAGE_CREATE"
+    envelope = await MessageHandler().convert(event, payload, "qq", features)
+
+    assert (envelope is not None) is allowed
+    if allowed:
+        assert envelope is not None
+        assert envelope["message_segment"] == {"type": "text", "data": "hello"}
+        assert "qq_timestamp" not in envelope["metadata"]
 
 
 async def test_c2c_conversion_records_user_and_metadata(monkeypatch: pytest.MonkeyPatch, features) -> None:
