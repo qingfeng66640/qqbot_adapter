@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -50,8 +51,15 @@ async def test_dns_mixed_public_and_private_is_blocked(monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize("error", [socket.gaierror(), RuntimeError("resolver failed")])
 async def test_dns_failure_is_blocked(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    """Reject unresolved media without logging the request's host or query."""
     def fail(_host: str) -> list[str]:
+        """Simulate DNS failure without making a lookup."""
         raise error
 
+    logger = MagicMock()
+    monkeypatch.setattr(ssrf_guard, "logger", logger)
     monkeypatch.setattr(ssrf_guard, "_resolve_hostname", fail)
-    assert await ssrf_guard.is_private_url("https://example.test/image.png") is True
+    assert await ssrf_guard.is_private_url("https://example.test/image.png?key=synthetic-key") is True
+    logger.warning.assert_called_once()
+    assert "example.test" not in str(logger.mock_calls)
+    assert "synthetic-key" not in str(logger.mock_calls)

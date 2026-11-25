@@ -119,11 +119,11 @@ require_mention = false
 
 检查 `group_list`、`private_list` 和 `ban_user_id` 使用的是 openid，而非真实 QQ 号。名单为空时不执行过滤；有内容的白名单只放行列表内目标。
 
-启用 `debug_log_raw_payload` 可确认事件是否到达 Adapter，但日志包含完整用户消息，只应临时启用。
+启用 `debug_log_raw_payload` 可通过事件类型和字段数量确认事件是否到达 Adapter；开关名为兼容而保留，不会输出完整事件。
 
 ### 用户名显示为 `QQ用户_xxxxxxxx`
 
-QQ 官方 C2C 事件通常没有 username。这不是收信故障。可通过 `features.user_alias_map` 手动设置，或让同一 openid 在群聊事件中被记录昵称。
+这不是收信故障。C2C 事件未提供 `author.username` 时，Adapter 依次查找 `features.user_alias_map`、同一账号下相同 OpenID 的群聊和私聊记录；均找不到才显示该占位名称。
 
 ## Interaction callback
 
@@ -250,11 +250,11 @@ debug_log_raw_payload = true
 debug_log_outbound_payload = true
 ```
 
-- 入站开关使用 info 日志记录完整事件 payload。
-- 出站开关使用 debug 日志记录 URL 和完整请求体；日志级别未显示 debug 时不会看到这些内容。
-- 长请求体可能被日志查看工具折叠或截断，不等于开关未生效。
+- 入站开关使用 info 日志记录事件类型和字段数量。
+- 出站开关使用 debug 日志记录请求结构摘要；日志级别未显示 debug 时不会看到摘要。
+- 如需核对具体请求内容，请使用合成数据和受控测试传输，不要把完整请求或凭据写入生产日志。
 
-日志可能含用户内容、openid、`msg_id`、事件 ID 和媒体 URL。排查结束后应关闭开关，并在分享日志前脱敏。
+其他诊断仍可能包含运行标识等信息，分享前请先检查和脱敏。
 
 ## Adapter 与上游故障的边界
 

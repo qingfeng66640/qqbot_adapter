@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
+import logging
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -236,6 +239,36 @@ async def test_media_ssrf_and_url_fallback(monkeypatch: pytest.MonkeyPatch, toke
         {}, "user", "u", "http://127.0.0.1/a", 1, "msg", "", True
     )
     handler._post_api.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fallback_fails", [False, True])
+@pytest.mark.parametrize("debug", [False, True])
+async def test_media_failure_logs_omit_url_and_response_values(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    token_provider: Any, fallback_fails: bool, debug: bool,
+) -> None:
+    """Keep the media request and fallback intact without logging their values."""
+    monkeypatch.setattr(outbound_module, "is_private_url", AsyncMock(return_value=False))
+    monkeypatch.setattr(outbound_module, "logger", logging.getLogger("qqbot.test.media"))
+    source = "https://media.test/a.png?sig=synthetic-media-marker"
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Simulate an upstream error that echoes the original URL."""
+        requests.append(request)
+        failed = request.url.path.endswith("/files") or fallback_fails
+        return httpx.Response(503 if failed else 200, json={"message": source})
+
+    with caplog.at_level(logging.DEBUG):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            handler = SendHandler(token_provider, client, debug_log_outbound_payload=debug)
+            assert await handler._send_media_message({}, "user", "u", source, 1, "", "", False) is False
+
+    assert [request.url.path.rsplit("/", 1)[-1] for request in requests] == ["files", "messages"]
+    assert json.loads(requests[0].content)["url"] == source
+    assert source in json.loads(requests[1].content)["content"]
+    assert any(record.name == "qqbot.test.media" for record in caplog.records)
+    assert "synthetic-media-marker" not in caplog.text
 
 
 @pytest.mark.parametrize(

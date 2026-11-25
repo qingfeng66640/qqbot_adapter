@@ -74,7 +74,7 @@ async def is_private_url(url: str) -> bool:
         try:
             addr = ipaddress.ip_address(hostname)
             if _is_in_private_networks(addr):
-                logger.warning(f"SSRF 检查阻止：内网 IP {hostname}, URL={url[:100]}")
+                logger.warning("SSRF 检查阻止：非公网 IP")
                 return True
             return False
         except ValueError:
@@ -88,19 +88,19 @@ async def is_private_url(url: str) -> bool:
                 try:
                     addr = ipaddress.ip_address(addr_str)
                     if _is_in_private_networks(addr):
-                        logger.warning(f'SSRF 检查阻止：域名 {hostname} 解析到内网 IP {addr_str}, URL={url[:100]}')
+                        logger.warning("SSRF 检查阻止：域名解析包含非公网 IP")
                         return True
                 except ValueError:
                     pass
         except socket.gaierror:
-            logger.warning(f"SSRF 检查：DNS 解析失败 {hostname}，阻止访问")
+            logger.warning("SSRF 检查：DNS 解析失败，阻止访问")
             return True
         except Exception:
-            logger.warning(f"SSRF 检查：未知 DNS 错误 {hostname}，保守阻止")
+            logger.warning("SSRF 检查：未知 DNS 错误，保守阻止")
             return True
 
         return False
 
     except Exception:
-        logger.warning(f"SSRF 检查异常，保守阻止: {url[:100]}")
+        logger.warning("SSRF 检查异常，保守阻止")
         return True

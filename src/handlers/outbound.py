@@ -520,7 +520,7 @@ class SendHandler:
                     msg_id, qq_timestamp, passive_reply_selected,
                 )
             except Exception:
-                logger.error(f"发送富媒体失败 (file_type={file_type})", exc_info=True)
+                logger.error(f"发送富媒体失败 (file_type={file_type})")
                 media_success = False
             success = media_success and success
 
@@ -638,7 +638,7 @@ class SendHandler:
             logger.error(f"分片上传失败：超过每日文件容量上限 (size={e.file_size})")
             return None
         except Exception:
-            logger.error("分片上传失败", exc_info=True)
+            logger.error("分片上传失败")
             return None
         finally:
             if tmp_path:
@@ -682,7 +682,7 @@ class SendHandler:
 
         # 外部 URL 需要 SSRF 检查（DNS 解析已异步化）
         if is_url and await is_private_url(media_source):
-            logger.warning(f"SSRF 检查阻止上传: {media_source[:100]}")
+            logger.warning("SSRF 检查阻止媒体上传")
             return False
 
         # 内联 Base64 非 legacy 模式走分片上传（官方文档化路径）
@@ -723,7 +723,7 @@ class SendHandler:
         try:
             upload_resp = await self._post_api(upload_url, headers, upload_body)
         except Exception:
-            logger.error(f"上传媒体失败 (file_type={file_type})", exc_info=True)
+            logger.error(f"上传媒体失败 (file_type={file_type})")
             # fallback: 发送文本链接
             if is_url:
                 await self._send_fallback_link(
@@ -740,9 +740,7 @@ class SendHandler:
         file_info = upload_resp.get("file_info", "") if isinstance(upload_resp, dict) else ""
 
         if not isinstance(file_info, str) or not file_info.strip():
-            code_val = upload_resp.get("code", "") if isinstance(upload_resp, dict) else ""
-            msg_val = str(upload_resp.get("message", ""))[:120] if isinstance(upload_resp, dict) else ""
-            logger.error(f"上传媒体失败，响应中没有有效 file_info: code={code_val} message={msg_val}")
+            logger.error("上传媒体失败，响应中没有有效 file_info")
             return False
 
         return await self._send_media_after_upload(
@@ -1125,7 +1123,7 @@ class SendHandler:
                 logger.warning(f"主动图片数据无效: {source_error or '未知错误'}")
                 return {"success": False, "error": "图片数据无效"}
             if is_url and await is_private_url(image_source):
-                logger.warning(f"SSRF 检查阻止主动上传: {image_source[:100]}")
+                logger.warning("SSRF 检查阻止主动图片上传")
                 return {"success": False, "error": "URL 未通过 SSRF 检查"}
 
             token = await self._token_provider.ensure_token()
@@ -1172,11 +1170,7 @@ class SendHandler:
                 upload_resp = await self._post_api(upload_url, headers, upload_body)
                 file_info = upload_resp.get("file_info", "") if isinstance(upload_resp, dict) else ""
             if not isinstance(file_info, str) or not file_info.strip():
-                logger.error(
-                    "主动图片发送失败：响应缺少有效 file_info, "
-                    f"code={upload_resp.get('code', '') if isinstance(upload_resp, dict) else ''}, "
-                    f"message={str(upload_resp.get('message', ''))[:120] if isinstance(upload_resp, dict) else ''}"
-                )
+                logger.error("主动图片发送失败：响应缺少有效 file_info")
                 return {"success": False, "error": "媒体上传失败"}
 
             # 发送 media 消息
@@ -1208,7 +1202,7 @@ class SendHandler:
                 "ref_idx": ref_idx,
             }
         except Exception as e:
-            logger.error("主动图片发送失败", exc_info=True)
+            logger.error("主动图片发送失败")
             return {"success": False, "error": _sanitize_proactive_error(e)}
 
     async def _send_fallback_link(
@@ -1243,9 +1237,9 @@ class SendHandler:
                 qq_timestamp,
                 passive_reply_selected,
             )
-            logger.info(f"媒体发送失败，已发送链接兜底: {media_url[:80]}")
+            logger.info("媒体发送失败，已发送链接兜底")
         except Exception:
-            logger.error(f"链接兜底也发送失败: {media_url[:80]}", exc_info=True)
+            logger.error("链接兜底也发送失败")
 
     async def upload_media_chunked(
         self,

@@ -86,13 +86,13 @@ QQ Bot 适配器已就绪
 enable_c2c_message = true
 ```
 
-QQ 官方 C2C 事件通常不返回用户名，因此 Neo-MoFox 中可能显示：
+C2C 事件未提供用户名，且没有手动映射或历史昵称时，Neo-MoFox 可能显示：
 
 ```text
 QQ用户_12345678
 ```
 
-这不会影响消息处理。如需显示固定昵称，可添加：
+这不会影响消息处理。可为此类事件配置备用昵称：
 
 ```toml
 [features]
@@ -101,7 +101,7 @@ user_alias_map = [
 ]
 ```
 
-用户 openid 可从入站调试日志或已知用户记录中获取。调试结束后应关闭原始 payload 日志。
+用户 openid 可从已知用户记录中获取；入站调试日志只记录事件结构摘要。
 
 ## 5. 测试群聊
 
@@ -244,10 +244,10 @@ debug_log_raw_payload = true
 debug_log_outbound_payload = true
 ```
 
-- `debug_log_raw_payload`：记录完整入站事件，适合查找 openid 和消息结构。
-- `debug_log_outbound_payload`：以 debug 级别记录发往 QQ API 的 URL 和完整请求体。
+- `debug_log_raw_payload`：记录入站事件类型和字段数量。
+- `debug_log_outbound_payload`：以 debug 级别记录发往 QQ API 的请求结构摘要。
 
-日志可能包含用户消息、openid、`msg_id` 和媒体 URL。排查结束后请关闭开关，并在分享日志前完成脱敏。
+分享日志前，请先检查其他诊断中的运行标识等信息并脱敏。
 
 ## 下一步
 

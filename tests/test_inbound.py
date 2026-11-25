@@ -16,6 +16,36 @@ from ..src.handlers import inbound as inbound_module
 from ..src.handlers.inbound import MessageHandler
 
 
+@pytest.mark.parametrize(
+    ("event", "debug", "level"),
+    [("C2C_MESSAGE_CREATE", True, "info"), ("FUTURE_EVENT", True, "info"),
+     ("FUTURE_EVENT", False, "debug")],
+)
+async def test_inbound_diagnostics_log_structure_only(
+    monkeypatch: pytest.MonkeyPatch, features: SimpleNamespace, event: str, debug: bool, level: str,
+) -> None:
+    """Report delivery without exposing message content or profile and scene values."""
+    logger = MagicMock()
+    monkeypatch.setattr(inbound_module, "logger", logger)
+    monkeypatch.setattr(inbound_module, "record_known_user", AsyncMock())
+    features.debug_log_raw_payload = debug
+    envelope = await MessageHandler().convert(event, {
+        "content": "synthetic-message-body",
+        "author": {"user_openid": "user", "username": "Name", "avatar": "https://avatar.test/?k=synthetic-avatar"},
+        "message_scene": {"ext": ["auth_token=synthetic-auth"]},
+    }, "qq", features)
+    if event == "C2C_MESSAGE_CREATE":
+        assert envelope is not None
+        assert envelope["message_segment"]["data"] == "synthetic-message-body"
+    else:
+        assert envelope is None
+    getattr(logger, level).assert_called_once()
+    assert event in getattr(logger, level).call_args.args[0]
+    assert "payload_fields=3" in getattr(logger, level).call_args.args[0]
+    for marker in ("synthetic-message-body", "synthetic-avatar", "synthetic-auth"):
+        assert marker not in str(logger.mock_calls)
+
+
 async def test_c2c_conversion_records_user_and_metadata(monkeypatch: pytest.MonkeyPatch, features) -> None:
     record = AsyncMock()
     monkeypatch.setattr(inbound_module, "record_known_user", record)

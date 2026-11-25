@@ -163,14 +163,14 @@ class QQBotAdapterConfig(BaseConfig):
         )
         debug_log_raw_payload: bool = Field(
             default=False,
-            description="开启后将所有消息事件的原始 JSON payload 打印到日志（仅用于调试排查）",
-            label="调试：打印原始 payload",
+            description="开启后记录入站事件类型和字段数量，不输出正文、头像 URL 或场景鉴权令牌",
+            label="调试：记录入站结构摘要",
             tag="debug",
         )
         debug_log_outbound_payload: bool = Field(
             default=False,
-            description="开启后将发往 QQ API 的完整请求体打印到日志（仅用于调试排查，可能包含完整回复内容）",
-            label="调试：打印出站请求体",
+            description="开启后记录 QQ API 请求结构摘要，不输出正文、媒体数据或签名 URL",
+            label="调试：记录出站请求摘要",
             tag="debug",
         )
         require_mention: bool = Field(
@@ -246,7 +246,7 @@ class QQBotAdapterConfig(BaseConfig):
         )
         user_alias_map: list[str | int] = Field(
             default_factory=list,
-            description="手动用户名映射，格式 openid:昵称（优先级最高）。私聊时按 openid 查找昵称",
+            description="私聊事件未提供用户名时优先使用的昵称映射，格式 openid:昵称",
             label="用户名映射",
             input_type="list",
             item_type="str",

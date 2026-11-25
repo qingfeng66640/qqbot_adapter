@@ -212,7 +212,7 @@ passive_reply_rate = 1.0
 
 ## 私聊用户名映射
 
-QQ 官方 C2C 事件通常不返回用户名。可手动配置昵称：
+C2C 事件未提供用户名时，可手动配置备用昵称：
 
 ```toml
 [features]
@@ -223,10 +223,11 @@ user_alias_map = [
 
 昵称解析顺序为：
 
-1. `user_alias_map` 手动映射；
-2. 从群聊事件中学习到的昵称；
-3. 已有 C2C 记录中的昵称；
-4. `QQ用户_{openid 前 8 位}`。
+1. 当前 C2C 事件提供的非空 `author.username`；
+2. `user_alias_map` 手动映射；
+3. 同一账号下、相同 OpenID 的群聊记录昵称；
+4. 同一账号下、相同 OpenID 的 C2C 记录昵称；
+5. `QQ用户_{openid 前 8 位}`。
 
 每项只按第一个冒号分隔，因此昵称本身可以包含冒号。
 
@@ -238,10 +239,10 @@ debug_log_raw_payload = false
 debug_log_outbound_payload = false
 ```
 
-- `debug_log_raw_payload`：记录 QQ 入站事件的完整 JSON。
-- `debug_log_outbound_payload`：以 debug 级别记录发往 QQ API 的 URL 和完整请求体，包括普通消息、媒体和流式请求。
+- `debug_log_raw_payload`：为兼容保留旧配置名，只记录入站事件类型和字段数量，不记录完整 JSON。
+- `debug_log_outbound_payload`：以 debug 级别记录普通、媒体和流式请求的结构摘要，不记录请求字段值。
 
-这些日志可能包含用户内容、openid、`msg_id` 等信息，只应在受控环境中临时启用。日志不会输出 Authorization 请求头，但仍不应公开分享未经脱敏的日志文件。
+其他诊断仍可能包含运行标识等信息，不应公开分享未经检查的日志文件。
 
 ## 常用 HTTP 配置
 

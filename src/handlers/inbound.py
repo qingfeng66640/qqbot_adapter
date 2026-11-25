@@ -179,18 +179,18 @@ class MessageHandler:
             logger.info(f"收到系统事件: {t}")
             return None
         else:
-            # 未处理的事件类型，debug 级别打印 payload 避免生产环境刷屏/泄露用户数据
-            # 同时保留排查能力（debug_log_raw_payload 开启时仍 info 打印）
+            # 只记录结构摘要，不输出场景鉴权令牌或头像 URL。
+            summary = f"未处理事件 (t={t}) payload_fields={len(d)}"
             if getattr(features_config, "debug_log_raw_payload", False):
-                logger.info(f'未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}')
+                logger.info(summary)
             else:
-                logger.debug(f'未处理事件 (t={t}) 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}')
+                logger.debug(summary)
             return None
 
     def _maybe_log_payload(self, d: dict[str, Any], t: str, features_config: Any) -> None:
-        """如果开启了 debug_log_raw_payload 配置，打印原始 payload。"""
+        """保留诊断开关，但不输出事件字段值。"""
         if getattr(features_config, "debug_log_raw_payload", False):
-            logger.info(f"收到 {t} 原始 payload:\n{json.dumps(d, ensure_ascii=False, indent=2)}")
+            logger.info(f"收到 {t} payload_fields={len(d)}")
 
     def _replace_mentions(self, content: str, mentions: list[dict[str, Any]]) -> str:
         """替换 content 中的 <@OPENID> 为可读格式 @<username：openid>。"""
