@@ -1,3 +1,5 @@
+"""管理 QQBot Adapter 的本地打包与市场发布。"""
+
 from __future__ import annotations
 
 import argparse
@@ -14,12 +16,25 @@ _PACKAGE_EXCLUSIONS = {"tests", "tools", "pytest.ini"}
 
 
 def _validate_mpdt_api() -> None:
+    """检查 MPDT 的排除项接口是否兼容。
+
+    Raises:
+        RuntimeError: MPDT 的排除项接口与本工具不兼容。
+    """
     if not isinstance(PackageManager.EXCLUDE_NAMES, set):
         raise RuntimeError("当前 MPDT 的 PackageManager.EXCLUDE_NAMES 不兼容，请更新打包工具")
 
 
 @contextmanager
 def temporary_package_exclusions() -> Iterator[None]:
+    """临时添加打包排除项，并在上下文结束时恢复原设置。
+
+    Yields:
+        None: 临时排除项生效期间的上下文。
+
+    Raises:
+        RuntimeError: MPDT 的排除项接口不兼容。
+    """
     _validate_mpdt_api()
     original = PackageManager.EXCLUDE_NAMES.copy()
     PackageManager.EXCLUDE_NAMES.update(_PACKAGE_EXCLUSIONS)
@@ -31,6 +46,18 @@ def temporary_package_exclusions() -> Iterator[None]:
 
 
 def package_local(*, output_dir: str = "dist", with_docs: bool = False) -> PackageResult:
+    """在本地构建插件发布包。
+
+    Args:
+        output_dir: 构建产物的输出目录。
+        with_docs: 是否将文档包含在发布包中。
+
+    Returns:
+        MPDT 返回的插件打包结果。
+
+    Raises:
+        RuntimeError: 插件构建失败或 MPDT 接口不兼容。
+    """
     with temporary_package_exclusions():
         result = build_plugin(
             plugin_path=str(PLUGIN_ROOT),
@@ -51,6 +78,15 @@ def publish_new_version(
     skip_push: bool = False,
     with_docs: bool = False,
 ) -> None:
+    """将插件新版本发布到指定仓库。
+
+    Args:
+        owner: 发布仓库的所有者。
+        repo: 发布仓库名称。
+        release_notes: 可选的版本说明。
+        skip_push: 是否跳过推送步骤。
+        with_docs: 是否将文档包含在发布包中。
+    """
     with temporary_package_exclusions():
         market_package_new_version(
             plugin_path=str(PLUGIN_ROOT),
@@ -63,6 +99,11 @@ def publish_new_version(
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    """创建本地构建与市场发布命令行解析器。
+
+    Returns:
+        配置完成的命令行解析器。
+    """
     parser = argparse.ArgumentParser(description="QQBot Adapter 本地构建与市场发布工具")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -80,6 +121,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    """解析命令行参数并执行所选的构建或发布操作。"""
     args = _build_parser().parse_args()
     if args.command == "build":
         package_local(output_dir=args.output_dir, with_docs=args.with_docs)
