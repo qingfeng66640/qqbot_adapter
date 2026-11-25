@@ -4,8 +4,9 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import httpx
 import pytest
@@ -45,6 +46,28 @@ def test_reply_limiter_limit_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr(outbound_module.time, "time", lambda: 4000.0)
     assert limiter.check("user", "u", "c2c", 4)[0] is True
+
+
+@pytest.mark.parametrize("check_before_record", [False, True])
+def test_reply_limiter_ttl_equality_and_expired_record_restart(
+    monkeypatch: pytest.MonkeyPatch, check_before_record: bool,
+) -> None:
+    """TTL 等号仍累计旧记录，超过 TTL 后 check 或 record 都可重建额度。"""
+    now = [1000.0]
+    monkeypatch.setattr(outbound_module, "time", SimpleNamespace(time=lambda: now[0]))
+    limiter = _ReplyLimiter()
+    limiter.record("user", "u", "synthetic-message")
+
+    now[0] += outbound_module.MESSAGE_REPLY_TTL
+    assert limiter.check("user", "u", "synthetic-message", 2) == (True, 1, None)
+    limiter.record("user", "u", "synthetic-message")
+    assert limiter.check("user", "u", "synthetic-message", 2) == (False, 0, "limit_exceeded")
+
+    now[0] += 0.001
+    if check_before_record:
+        assert limiter.check("user", "u", "synthetic-message", 2) == (True, 2, None)
+    limiter.record("user", "u", "synthetic-message")
+    assert limiter.check("user", "u", "synthetic-message", 2) == (True, 1, None)
 
 
 def test_text_body_and_sequence_wrap(token_provider) -> None:
@@ -205,6 +228,46 @@ async def test_post_api_network_retries_but_http_errors_do_not(monkeypatch: pyte
     with pytest.raises(httpx.HTTPStatusError):
         await handler._post_api("https://api.test", {}, {})
     assert handler._http_client.post.await_count == 1
+
+
+@pytest.mark.parametrize(("retries", "succeed"), [(-3, False), (0, True), (2, True)])
+async def test_post_retry_budget_clamps_negative_and_accepts_last_success(
+    monkeypatch: pytest.MonkeyPatch, token_provider: Any, retries: int, succeed: bool,
+) -> None:
+    """负重试预算仍发送一次，正常预算允许最后一次请求成功。"""
+    sleep = AsyncMock()
+    monkeypatch.setattr(outbound_module.asyncio, "sleep", sleep)
+    budget = max(0, retries)
+    requests: list[httpx.Request] = []
+    failure = httpx.ConnectError("synthetic transport failure")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """通过真实 HTTPX transport 在指定尝试恢复。"""
+        requests.append(request)
+        if succeed and len(requests) == budget + 1:
+            return httpx.Response(200, json={"id": "synthetic-sent"})
+        raise failure
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler = SendHandler(
+            token_provider, client, retry_max_attempts=retries,
+            retry_backoff_base=1.0, retry_jitter=0.0,
+        )
+        assert handler._retry_max_attempts == budget
+        pending = handler.post_api("https://api.test/messages", {}, {"content": "synthetic"})
+        if succeed:
+            assert await pending == {"id": "synthetic-sent"}
+        else:
+            with pytest.raises(httpx.ConnectError) as raised:
+                await pending
+            assert raised.value is failure
+
+    assert client.is_closed
+    assert len(requests) == budget + 1
+    assert all(request.method == "POST" for request in requests)
+    assert len({request.content for request in requests}) == 1
+    assert sleep.await_args_list == ([] if budget == 0 else [call(1.0), call(2.0)])
+    token_provider.fetch_token.assert_not_awaited()
 
 
 async def test_send_text_passive_and_proactive(token_provider) -> None:
@@ -477,6 +540,44 @@ async def test_envelope_fails_when_voice_upload_fails(token_provider) -> None:
     }
 
     assert await handler.send(envelope) is False
+
+
+async def test_text_failure_does_not_skip_media_and_overall_result_stays_failed(
+    token_provider: Any,
+) -> None:
+    """文本失败后仍尝试媒体上传与发送，但整条信封结果不被媒体成功覆盖。"""
+    requests: list[httpx.Request] = []
+    message_posts = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """只让首个文本 POST 失败，媒体上传及其消息沿真实路径成功。"""
+        nonlocal message_posts
+        requests.append(request)
+        if request.url.path.endswith("/files"):
+            return httpx.Response(200, json={"file_info": "synthetic-file"})
+        message_posts += 1
+        if message_posts == 1:
+            return httpx.Response(500, json={"message": "synthetic text failure"})
+        return httpx.Response(200, json={"id": "synthetic-media-message"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler = SendHandler(token_provider, client, retry_max_attempts=0, media_upload_mode="legacy")
+        envelope = {
+            "message_info": {"user_info": {"user_id": "synthetic-user"}},
+            "message_segment": [
+                {"type": "text", "data": "synthetic text"},
+                {"type": "voice", "data": "base64|UklGRiQJAQBXQVZF"},
+            ],
+            "metadata": {},
+        }
+        assert await handler.send(envelope) is False
+
+    assert [request.url.path for request in requests] == [
+        "/v2/users/synthetic-user/messages",
+        "/v2/users/synthetic-user/files",
+        "/v2/users/synthetic-user/messages",
+    ]
+    assert json.loads(requests[-1].content)["media"]["file_info"] == "synthetic-file"
 
 
 async def test_emoji_segment_sends_as_image(token_provider) -> None:
