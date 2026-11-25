@@ -125,6 +125,53 @@ async def test_cancel_waits_for_file_thread_before_unlink(
     assert not list(media_temp.iterdir())
 
 
+async def test_cancel_waits_for_thread_failure_before_cleanup(
+    manager: TaskManager, media_temp: Path, monkeypatch: pytest.MonkeyPatch,
+    token_provider: FakeTokenProvider,
+) -> None:
+    """哈希线程取消后仍发生 I/O 错误时，先关闭文件句柄再传播父取消。"""
+    loop = asyncio.get_running_loop()
+    worker_open = asyncio.Event()
+    release = threading.Event()
+    worker_closed = threading.Event()
+    observed: list[Path] = []
+    failure = OSError("synthetic file read failure")
+
+    def fail_after_release(path: str, size: int) -> dict[str, str]:
+        """在线程持有真实临时文件时等待，再触发合成读取异常。"""
+        observed.append(Path(path))
+        try:
+            with open(path, "rb") as handle:
+                assert handle.read(1)
+                loop.call_soon_threadsafe(worker_open.set)
+                if not release.wait(timeout=5):
+                    raise TimeoutError("test did not release file reader")
+                raise failure
+        finally:
+            worker_closed.set()
+
+    monkeypatch.setattr(chunked, "_compute_file_hashes", fail_after_release)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200))) as client:
+        owner = manager.create_task(_inline_upload(client, token_provider), name="inline-failing-reader").task
+        assert owner is not None
+        try:
+            await asyncio.wait_for(worker_open.wait(), timeout=3)
+            owner.cancel()
+            assert not (await asyncio.wait({owner}, timeout=0.05))[0]
+            assert len(observed) == 1 and observed[0].exists()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(owner, timeout=3)
+        finally:
+            release.set()
+            await asyncio.gather(owner, return_exceptions=True)
+
+    assert owner.cancelled()
+    assert worker_closed.is_set()
+    assert observed and not observed[0].exists()
+    assert manager.get_active_task_count() == 0
+
+
 @pytest.mark.parametrize("source", ["parent", "part", "part_error", "part_error_then_cancel"])
 async def test_interruption_joins_current_batch_without_recancelling_peer(
     source: str, manager: TaskManager, media_temp: Path, token_provider: FakeTokenProvider,

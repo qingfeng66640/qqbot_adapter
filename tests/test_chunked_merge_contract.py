@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import gc
+import hashlib
 import importlib
 import json
 from collections.abc import AsyncIterator
@@ -11,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import httpx
 import pytest
@@ -631,3 +632,241 @@ async def test_progress_interruption_never_starts_later_batch_or_merges(
     gc.collect()
     assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning) and "never awaited" in str(w.message)]
     assert path.read_bytes() == content
+
+
+@pytest.mark.parametrize("operation", ["finish", "complete"])
+@pytest.mark.parametrize("succeed", [False, True])
+async def test_finish_and_complete_zero_retry_budget_still_attempt_once(
+    monkeypatch: pytest.MonkeyPatch, operation: str, succeed: bool,
+) -> None:
+    """零重试预算仍发送首次请求，失败时保留结构化平台错误。"""
+    constant = "PART_FINISH_MAX_RETRIES" if operation == "finish" else "COMPLETE_UPLOAD_MAX_RETRIES"
+    monkeypatch.setattr(chunked, constant, 0)
+    sleep = AsyncMock()
+    monkeypatch.setattr(chunked.asyncio, "sleep", sleep)
+    requests: list[httpx.Request] = []
+    expected_path = (
+        "/v2/groups/synthetic-group/upload_part_finish" if operation == "finish"
+        else "/v2/groups/synthetic-group/files"
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """提供可解码的合成成功或业务失败响应。"""
+        requests.append(request)
+        if succeed:
+            return httpx.Response(200, json={"file_info": "synthetic-file-info"})
+        return httpx.Response(503, json={"code": 50001, "message": "synthetic busy"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        if operation == "finish":
+            pending = chunked._upload_part_finish(
+                BASE, "synthetic-token", "group", "synthetic-group",
+                "synthetic-upload", 0, 4, "synthetic-md5", client,
+            )
+        else:
+            pending = chunked._complete_upload(
+                BASE, "synthetic-token", "group", "synthetic-group",
+                "synthetic-upload", 4, "synthetic.bin", client,
+            )
+        if succeed:
+            result = await pending
+            assert result == (None if operation == "finish" else {"file_info": "synthetic-file-info"})
+        else:
+            with pytest.raises(chunked.ApiError) as raised:
+                await pending
+            assert (raised.value.status, raised.value.path, raised.value.biz_code) == (503, expected_path, 50001)
+            assert str(raised.value) == "synthetic busy"
+
+    assert client.is_closed
+    assert [(request.method, request.url.path) for request in requests] == [("POST", expected_path)]
+    sleep.assert_not_awaited()
+
+
+async def test_hashes_include_exact_ten_megabyte_prefix(tmp_path: Path) -> None:
+    """真实文件跨越 md5_10m 截断点后，三个摘要各自符合协议范围。"""
+    prefix = b"a" * chunked.MD5_10M_SIZE
+    content = prefix + b"tail" * 5000
+    path = tmp_path / "synthetic-large.bin"
+    path.write_bytes(content)
+
+    result = await chunked._run_file_io(lambda: chunked._compute_file_hashes(str(path), len(content)))
+
+    assert result == {
+        "md5": hashlib.md5(content).hexdigest(),
+        "sha1": hashlib.sha1(content).hexdigest(),
+        "md5_10m": hashlib.md5(prefix).hexdigest(),
+    }
+    assert result["md5"] != result["md5_10m"]
+
+
+@pytest.mark.parametrize("network_error", [False, True])
+@pytest.mark.parametrize("exhaust", [False, True])
+async def test_presigned_put_retries_without_auth_and_preserves_last_failure(
+    monkeypatch: pytest.MonkeyPatch, network_error: bool, exhaust: bool,
+) -> None:
+    """签名 PUT 对失败按 1/2 秒退避，保留末次错误且不添加 QQ 凭据头。"""
+    sleep = AsyncMock()
+    monkeypatch.setattr(chunked.asyncio, "sleep", sleep)
+    requests: list[httpx.Request] = []
+    failures = [httpx.ReadError(f"synthetic read failure {index}") for index in range(3)]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """第三次才成功，或在三个尝试中持续返回合成失败。"""
+        requests.append(request)
+        if not exhaust and len(requests) == 3:
+            return httpx.Response(200, headers={"ETag": "synthetic-etag"})
+        if network_error:
+            raise failures[len(requests) - 1]
+        return httpx.Response(503, text="synthetic gateway failure")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        if exhaust:
+            error_type = httpx.ReadError if network_error else RuntimeError
+            with pytest.raises(error_type) as raised:
+                await chunked._put_to_presigned_url("https://cos.test/part", b"abc", 0, 1, client)
+            if network_error:
+                assert raised.value is failures[-1]
+            else:
+                assert str(raised.value).startswith("COS PUT failed: 503 - ")
+        else:
+            await chunked._put_to_presigned_url("https://cos.test/part", b"abc", 0, 1, client)
+
+    assert client.is_closed
+    assert len(requests) == 3
+    assert all(request.content == b"abc" for request in requests)
+    assert all(request.headers["Content-Length"] == "3" for request in requests)
+    assert all("Authorization" not in request.headers for request in requests)
+    assert sleep.await_args_list == [call(1.0), call(2.0)]
+
+
+@pytest.mark.parametrize("case", ["missing", "empty", "oversized"])
+async def test_local_file_validation_precedes_token_or_network(
+    tmp_path: Path, case: str,
+) -> None:
+    """无效文件在读取 token 和触达传输边界前被拒绝。"""
+    path = tmp_path / "synthetic-input.bin"
+    if case == "empty":
+        path.write_bytes(b"")
+    elif case == "oversized":
+        with path.open("wb") as handle:
+            handle.truncate(chunked.MAX_UPLOAD_SIZE_IMAGE + 1)
+    token = AsyncMock(return_value="synthetic-token")
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """记录任何越过本地校验的意外请求。"""
+        requests.append(request)
+        return httpx.Response(200, json={})
+
+    expected = FileNotFoundError if case == "missing" else ValueError
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(expected):
+            await chunked.chunked_upload(BASE, token, "user", "test-target", str(path), 1, client)
+
+    assert client.is_closed
+    token.assert_not_awaited()
+    assert requests == []
+
+
+@pytest.mark.parametrize("code", [chunked.UPLOAD_PREPARE_FALLBACK_CODE, 40001])
+async def test_prepare_error_classification_preserves_local_upload_facts(
+    tmp_path: Path, code: int,
+) -> None:
+    """只有已定义的预上传额度码转换专用异常，其他业务码保持 ApiError。"""
+    path = tmp_path / "synthetic.bin"
+    path.write_bytes(b"payload")
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """仅提供一份合成上传申请失败响应。"""
+        requests.append(request)
+        return httpx.Response(400, json={"code": code, "message": "synthetic rejected"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        expected = (
+            chunked.UploadDailyLimitExceededError
+            if code == chunked.UPLOAD_PREPARE_FALLBACK_CODE else chunked.ApiError
+        )
+        with pytest.raises(expected) as raised:
+            await chunked.chunked_upload(
+                BASE, AsyncMock(return_value="synthetic-token"), "group", "test-target",
+                str(path), 4, client,
+            )
+
+    assert client.is_closed
+    assert str(raised.value) == "synthetic rejected"
+    assert len(requests) == 1
+    assert requests[0].url.path.endswith("/upload_prepare")
+    if code == chunked.UPLOAD_PREPARE_FALLBACK_CODE:
+        assert raised.value.file_path == str(path)
+        assert raised.value.file_size == len(b"payload")
+    else:
+        assert raised.value.biz_code == code
+        assert raised.value.path.endswith("/upload_prepare")
+
+
+@pytest.mark.parametrize("one_based", [False, True])
+@pytest.mark.parametrize("upload_config", [None, {"concurrency": 2}])
+async def test_full_upload_refreshes_tokens_and_reports_exact_progress(
+    tmp_path: Path, one_based: bool, upload_config: dict[str, int] | None,
+) -> None:
+    """完整上传验证阶段取票、实际分片摘要与逐步累计进度。"""
+    content = b"abcdefg"
+    path = tmp_path / "synthetic-sample.bin"
+    path.write_bytes(content)
+    first = int(one_based)
+    requests: list[httpx.Request] = []
+    tokens = AsyncMock(side_effect=["prepare-token", "part-a", "part-b", "complete-token"])
+    progress = AsyncMock()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """在本地 MockTransport 提供申请、PUT 与完成阶段的合成响应。"""
+        requests.append(request)
+        if request.url.path.endswith("upload_prepare"):
+            return httpx.Response(200, json={
+                "upload_id": "synthetic-upload", "block_size": 4,
+                "upload_config": upload_config, "concurrency": 0,
+                "parts": [
+                    {"index": first, "presigned_url": "https://cos.test/a"},
+                    {"index": first + 1, "presigned_url": "https://cos.test/b"},
+                ],
+            })
+        if request.url.path.endswith("/files"):
+            return httpx.Response(200, json={"file_info": "synthetic-ready", "ttl": 600})
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await chunked.chunked_upload(
+            BASE, tokens, "user", "test-target", str(path), 4, client, progress,
+        )
+
+    assert client.is_closed
+    assert result == {"file_info": "synthetic-ready", "ttl": 600}
+    prepare_request = requests[0]
+    prepare_body = json.loads(prepare_request.content)
+    assert prepare_body["file_name"] == path.name
+    assert prepare_body["file_size"] == len(content)
+    assert prepare_body["md5"] == hashlib.md5(content).hexdigest()
+    assert prepare_body["md5_10m"] == prepare_body["md5"]
+    assert prepare_body["sha1"] == hashlib.sha1(content).hexdigest()
+    assert prepare_request.headers["Authorization"] == "QQBot prepare-token"
+
+    puts = {request.url.path: request for request in requests if request.method == "PUT"}
+    assert {key: request.content for key, request in puts.items()} == {"/a": b"abcd", "/b": b"efg"}
+    assert all("Authorization" not in request.headers for request in puts.values())
+    finishes = [json.loads(request.content) for request in requests if request.url.path.endswith("upload_part_finish")]
+    assert sorted((body["part_index"], body["block_size"]) for body in finishes) == [(first, 4), (first + 1, 3)]
+    assert {body["md5"] for body in finishes} == {
+        hashlib.md5(b"abcd").hexdigest(), hashlib.md5(b"efg").hexdigest(),
+    }
+    assert tokens.await_count == 4
+    assert requests[-1].headers["Authorization"] == "QQBot complete-token"
+    progress_values = sorted(
+        (item.args[0].completed_parts, item.args[0].uploaded_bytes)
+        for item in progress.await_args_list
+    )
+    assert progress_values == [(1, 4), (2, 7)]
+    assert all(
+        item.args[0].total_parts == 2 and item.args[0].total_bytes == len(content)
+        for item in progress.await_args_list
+    )
