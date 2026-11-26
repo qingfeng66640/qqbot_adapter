@@ -135,8 +135,15 @@ def _normalize_media_source(
         return None, False, "媒体数据为空"
 
     source = source.strip()
-    parsed = urlparse(source)
+    try:
+        parsed = urlparse(source)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None, False, "媒体 URL 格式无效"
     if parsed.scheme.lower() in {"http", "https"}:
+        if not hostname or (port is not None and not 1 <= port <= 65535):
+            return None, False, "媒体 URL 格式无效"
         return source, True, None
     if file_type == FILE_TYPE_IMAGE:
         payload, error = _normalize_inline_image(source)
