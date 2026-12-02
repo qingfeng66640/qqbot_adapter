@@ -78,17 +78,28 @@ streaming_content_type = "markdown"
 http2 = true
 ```
 
-开发测试建议使用 `sandbox`；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。只接收群聊/C2C 消息时使用默认 `33554432`。常用 intents 组合如下：
+开发测试建议使用 `sandbox`；`production` 需要在 QQ 开放平台配置服务器 IP 白名单。
 
-| 需求 | `connection.intents` |
-| --- | ---: |
-| 普通群聊与 C2C | `33554432` |
-| 普通群聊/C2C + 群成员事件/入群申请 | `50331648` |
-| 普通群聊/C2C + Interaction | `100663296` |
-| 普通群聊/C2C + 群成员事件/入群申请 + Interaction | `117440512` |
+#### 按需配置 Intents
 
-Intents 是按位组合的事件订阅掩码。对应权限必须先在 QQ 开放平台开通；Adapter 会在 Identify 中原样发送配置值，不会静默加入 `GROUP_MEMBER_EVENT (1 << 24)` 或 `INTERACTION (1 << 26)`。注意 `GROUP_JOIN_REQUEST`（加群申请）归属于 `GROUP_MEMBER_EVENT (1 << 24)`，默认值 `33554432` 不包含该事件。鉴权失败后的自动降级仅用于探测可用权限，不代表自动获得权限。完整 bit 对照、组合表达式和行为边界见[配置指南](docs/configuration.md#gateway-intents)。
+**只想接收私聊和群里 @ 机器人的消息，不用改 `intents`。** 默认值 `33554432` 用于订阅 C2C 和群聊事件；仅安装 `qqbot_expand` 也不需要修改。
 
+若想接收群内未 @ 机器人的普通消息，需同时满足两层条件：先在 QQ 群侧打开“接收所有消息”（平台是否实际投递仍取决于对应权限和投递状态）；再在 Adapter 配置中设置 `require_mention = false`，关闭本地 @ 门控。平台开关不会替你关闭 Adapter 的本地门控，关闭本地门控也不会让平台开始投递未 @ 消息。
+
+需要接收入群申请或按钮回调时，在**运行实例的 Neo-MoFox 根目录**打开 `config/plugins/qqbot_adapter/config.toml`（不是 Expand 的配置）。找到已有的 `[connection]`，用下表对应的**一行**替换原有的 `intents`，不要新建第二个 `[connection]`。
+
+下表从默认订阅起步，保留正常群聊和私聊。如果已经配置了其他自定义订阅位，不要直接覆盖，请按[高级配置位表](docs/configuration.md#gateway-intents)合并所需订阅。
+
+| 还想接收什么 | 复制这一行 |
+| --- | --- |
+| 入群申请 | `intents = 50331648` |
+| 按钮回调 | `intents = 100663296` |
+| 入群申请和按钮回调 | `intents = 117440512` |
+
+- **入群申请**：只有机器人是目标群管理员时，QQ 才会投递 `GROUP_JOIN_REQUEST`。
+- **按钮回调**：这里指 `action.type=1` 的回调按钮，不是 `action.type=2` 的指令按钮。
+
+按需在 QQ 开放平台取得对应权限。保存后让 Adapter 重新连接（例如重启 Neo-MoFox），在日志中核对实际发送的 `Identify` 中的 `intents`。写入配置或看到 `READY` 都不代表 QQ 已实际投递所需事件；请按需验证入群申请或回调按钮是否触发相应事件。
 
 ### 3. 启动
 

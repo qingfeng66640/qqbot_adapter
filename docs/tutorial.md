@@ -54,6 +54,7 @@ http2 = true
 - AppID 和 AppSecret 必须属于同一个 QQ 机器人应用。
 - 开发测试使用 `env = "sandbox"`。
 - 当前只支持单分片，`shard_count` 必须为 `1`。
+- 只做普通群聊和私聊时不用改 `intents`，仅安装 `qqbot_expand` 也不用改。需要接收入群申请或按钮回调时，见 [README 快速配置](../README.md#按需配置-intents)。
 - 不要公开配置文件或将 AppSecret 写入日志、截图和公开仓库。
 
 ## 3. 启动 Neo-MoFox
@@ -119,14 +120,14 @@ enable_group_message = true
 require_mention = true
 ```
 
-如需让所有普通群消息都进入 Neo-MoFox：
+如需接收群内未 @ 机器人的普通消息，需要同时开启平台投递和 Adapter 本地放行：先在 QQ 群侧打开“接收所有消息”，再在 Neo-MoFox 配置中关闭 `require_mention`：
 
 ```toml
 [features]
 require_mention = false
 ```
 
-公开群聊中关闭 @ 限制可能显著增加消息量和模型调用量，请根据实际场景使用名单限制。
+QQ 侧开关是平台投递未 @ 群消息的必要条件，但不保证实际投递每一条消息；`require_mention = false` 只关闭 Adapter 对已收到群消息的本地 @ 门控。只改这一项不会让 QQ 开始推送未 @ 消息；平台开关也不会绕过 Adapter 的名单、封禁等过滤。公开群聊中放开两层限制可能显著增加消息量和模型调用量，请按需配合名单限制。
 
 ## 6. 限制可使用的群和用户
 
