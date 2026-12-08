@@ -249,4 +249,4 @@ qqbot_adapter/
 
 **作者**：qf
 **版本**：1.8.1
-**许可证**：GPL-3.0
+**许可证**：本插件自有部分采用 [GNU AGPL 第 3 版](LICENSE)（仅第 3 版，SPDX：`AGPL-3.0-only`）；来自上游的部分保留 MIT 许可，见[第三方许可声明](THIRD_PARTY_NOTICES.md)。

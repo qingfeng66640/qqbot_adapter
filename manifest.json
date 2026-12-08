@@ -16,7 +16,7 @@
         "qq",
         "websocket"
     ],
-    "license": "GPL-3.0",
+    "license": "AGPL-3.0-only AND MIT",
     "dependencies": {
         "plugins": [],
         "components": []
